@@ -28,7 +28,8 @@ from .generators import (
     SupplyChainGenerator,
     SupportGenerator,
 )
-from .generators.base import MasterCache, SinkDispatcher, load_profile
+from .generators.base import SINK_FLAG_HELP, MasterCache, SinkDispatcher, load_profile
+from .routing import Destination, destination_for
 from .utils.time_utils import generate_crisis_days
 
 log = structlog.get_logger()
@@ -83,26 +84,102 @@ _REQUIRED_CACHE_TABLES = {
 }
 
 
-def _load_master_cache(full_config: dict) -> MasterCache:
+def _read_from_files(table_name: str, full_config: dict) -> pd.DataFrame | None:
+    """Read a table from whichever file sink wrote it, or None if absent."""
     out = full_config.get("output", {})
-    parquet_base = Path(out.get("parquet_path", "./output/parquet"))
-    csv_base = Path(out.get("csv_path", "./output/csv"))
+    candidates = [
+        Path(out.get("parquet_path", "./output/parquet")) / table_name / "data.parquet",
+        Path(out.get("csv_path", "./output/csv")) / f"{table_name}.csv",
+        Path(out.get("xlsx_path", "./output/xlsx")) / f"{table_name}.xlsx",
+    ]
+    for path in candidates:
+        if not path.exists():
+            continue
+        if path.suffix == ".parquet":
+            return pd.read_parquet(path)
+        if path.suffix == ".csv":
+            return pd.read_csv(path)
+        return pd.read_excel(path)
+    return None
+
+
+def _read_routed_table(table_name: str, full_config: dict) -> pd.DataFrame | None:
+    """Read a table from its routed destination, or None if unavailable.
+
+    Under ``--sink native`` the master tables live in Postgres rather than on
+    disk, so `stream` can't rebuild its FK cache from files alone.
+    """
+    dest = destination_for(table_name)
+    out = full_config.get("output", {})
+
+    if dest in (Destination.POSTGRES, Destination.SQLSERVER):
+        from sqlalchemy import create_engine, inspect
+
+        if dest is Destination.POSTGRES:
+            url = out.get("postgres_url") or os.environ.get("RCD_POSTGRES_URL")
+        else:
+            url = out.get("sqlserver_url") or os.environ.get("RCD_SQLSERVER_URL")
+        if not url:
+            return None
+        engine = create_engine(url, pool_pre_ping=True)
+        if not inspect(engine).has_table(table_name):
+            return None
+        return pd.read_sql_table(table_name, engine)
+
+    if dest is Destination.MONGODB:
+        from pymongo import MongoClient
+
+        url = out.get("mongodb_url") or os.environ.get("RCD_MONGODB_URL")
+        if not url:
+            return None
+        collection = MongoClient(url).get_default_database()[table_name]
+        if collection.estimated_document_count() == 0:
+            return None
+        return pd.DataFrame(list(collection.find({}, {"_id": 0})))
+
+    if dest in (Destination.CSV, Destination.PARQUET, Destination.XLSX):
+        return _read_from_files(table_name, full_config)
+
+    # OTel-routed tables are write-only; nothing in _CACHE_TABLES routes there.
+    return None
+
+
+def _load_master_cache(full_config: dict, sink: str = "native") -> MasterCache:
+    """Rebuild the FK cache from previously generated output.
+
+    In ``native`` mode each table is read from its routed home; for the
+    single-target export sinks everything is read back off disk as before.
+    """
+    routed = sink == "native"
 
     tables: dict[str, pd.DataFrame] = {}
     for table_name in _CACHE_TABLES:
-        parquet_file = parquet_base / table_name / "data.parquet"
-        csv_file = csv_base / f"{table_name}.csv"
-        if parquet_file.exists():
-            tables[table_name] = pd.read_parquet(parquet_file)
-        elif csv_file.exists():
-            tables[table_name] = pd.read_csv(csv_file)
+        df = (
+            _read_routed_table(table_name, full_config)
+            if routed
+            else _read_from_files(table_name, full_config)
+        )
+        if df is not None and not df.empty:
+            tables[table_name] = df
 
     missing = _REQUIRED_CACHE_TABLES - set(tables.keys())
     if missing:
-        typer.echo(
-            f"Missing master tables: {sorted(missing)}. Run 'rcd-data generate' first.",
-            err=True,
-        )
+        if routed:
+            where = ", ".join(
+                f"{t}→{destination_for(t)}" for t in sorted(missing)
+            )
+            typer.echo(
+                f"Missing master tables: {sorted(missing)} (expected at {where}).\n"
+                "Run 'rcd-data generate --sink native' first, and make sure the "
+                "matching RCD_*_URL env vars are set.",
+                err=True,
+            )
+        else:
+            typer.echo(
+                f"Missing master tables: {sorted(missing)}. "
+                f"Run 'rcd-data generate --sink {sink}' first.",
+                err=True,
+            )
         raise typer.Exit(1)
 
     cache = MasterCache()
@@ -125,7 +202,7 @@ def _resolve_domains(only: str | None) -> list[str]:
 def generate(
     profile: Annotated[str, typer.Option("--profile", "-p", help="Profile: demo | standard | loadtest")] = "demo",
     seed: Annotated[int, typer.Option("--seed", "-s", help="Random seed for reproducibility")] = 42,
-    sink: Annotated[str, typer.Option("--sink", help="Output sink: csv | parquet | jsonl | xlsx | postgres | sqlserver | mongodb | redis | all")] = "parquet",
+    sink: Annotated[str, typer.Option("--sink", help=f"Output sink: {SINK_FLAG_HELP}")] = "native",
     only: Annotated[Optional[str], typer.Option("--only", help="Comma-separated list of domains to generate")] = None,
     config: Annotated[str, typer.Option("--config", "-c", help="Path to config.yaml")] = DEFAULT_CONFIG,
 ) -> None:
@@ -139,6 +216,18 @@ def generate(
     # 2. Load profile and config
     profile_cfg, full_config = load_profile(config, profile)
     dispatcher = SinkDispatcher.from_flag(sink, profile_cfg, full_config)
+
+    # Make the mode explicit: "native" and "all" differ enormously in what
+    # they write, and the distinction is easy to miss in a scrollback.
+    if dispatcher.is_routed:
+        from .routing import validate_routes
+
+        validate_routes()
+        typer.echo(
+            "Routing each table to its own store (run 'rcd-data info' for the map)."
+        )
+    else:
+        typer.echo(f"Export mode: writing every table to '{sink}'.")
 
     # 3. Phase 1 — Master data
     cache = MasterCache()
@@ -205,13 +294,31 @@ def generate(
 
 @app.command()
 def validate(
-    output: Annotated[str, typer.Option("--output", "-o", help="Path to generated Parquet/CSV output")] = "./output",
-    format: Annotated[str, typer.Option("--format", "-f", help="Output format to validate: parquet | csv")] = "parquet",
+    output: Annotated[str, typer.Option("--output", "-o", help="Path to generated file output")] = "./output",
+    format: Annotated[
+        str,
+        typer.Option(
+            "--format",
+            "-f",
+            help=(
+                "Where to read tables from: native (each table from its routed "
+                "store) | parquet | csv | jsonl | xlsx | postgres | sqlserver | mongodb"
+            ),
+        ),
+    ] = "native",
 ) -> None:
-    """Run referential integrity checks on generated data."""
+    """Run referential integrity checks on generated data.
+
+    With the default ``native`` format each table is read from the store it was
+    routed to, so this is a cross-store check: it verifies that, for example,
+    ``ticket_messages`` in MongoDB still reference ``tickets`` in Postgres.
+    """
     import subprocess
 
-    typer.echo(f"Running referential integrity checks on {output} ({format})...")
+    if format == "native":
+        typer.echo("Running cross-store referential integrity checks (native routing)...")
+    else:
+        typer.echo(f"Running referential integrity checks on {output} ({format})...")
     env = {**os.environ, "RCD_OUTPUT_DIR": output, "RCD_OUTPUT_FORMAT": format}
     result = subprocess.run(
         [
@@ -219,15 +326,34 @@ def validate(
             "rcd_data/tests/test_referential_integrity.py",
             "-v",
             "--tb=short",
+            # Surfaced below so "everything skipped" can't masquerade as a pass.
+            "-rs",
         ],
         check=False,
+        capture_output=True,
+        text=True,
         env=env,
     )
-    if result.returncode == 0:
-        typer.echo("All checks passed.")
-    else:
+    typer.echo(result.stdout, nl=False)
+    if result.stderr:
+        typer.echo(result.stderr, nl=False, err=True)
+
+    if result.returncode != 0:
         typer.echo("Some checks failed. See output above.", err=True)
-    raise typer.Exit(result.returncode)
+        raise typer.Exit(result.returncode)
+
+    # pytest exits 0 when every test skips, which would otherwise read as a
+    # clean bill of health for data that was never actually looked at.
+    if " passed" not in result.stdout:
+        typer.echo(
+            "No checks ran — every table was skipped, meaning none could be read.\n"
+            f"Check that 'rcd-data generate --sink {format}' has run and that the "
+            "matching RCD_*_URL env vars are set.",
+            err=True,
+        )
+        raise typer.Exit(1)
+
+    typer.echo("All checks passed.")
 
 
 @app.command()
@@ -244,14 +370,23 @@ def info(
             f"  {name:12s}  customers={p['n_customers']:>8,}  orders={p['n_orders']:>12,}  days={p['date_range_days']}"
         )
     typer.echo(f"\nDomains: {', '.join(DOMAIN_MAP.keys())}")
-    typer.echo("Sinks:   csv | parquet | jsonl | xlsx | postgres | sqlserver | mongodb | redis | all")
+    typer.echo(f"Sinks:   {SINK_FLAG_HELP}")
+
+    from .routing import describe_routes, validate_routes
+
+    typer.echo("\nNative routing (--sink native) — each table written once:")
+    typer.echo(describe_routes())
+    try:
+        validate_routes()
+    except ValueError as exc:
+        typer.echo(f"\nWARNING: {exc}", err=True)
 
 
 @app.command()
 def stream(
     profile: Annotated[str, typer.Option("--profile", "-p", help="Profile name for FK pool sizing")] = "demo",
     seed: Annotated[int, typer.Option("--seed", "-s", help="Base random seed")] = 42,
-    sink: Annotated[str, typer.Option("--sink", help="Output sink: csv | parquet | jsonl | xlsx | postgres | sqlserver | mongodb | redis | all")] = "parquet",
+    sink: Annotated[str, typer.Option("--sink", help=f"Output sink: {SINK_FLAG_HELP}")] = "native",
     rows_per_tick: Annotated[int, typer.Option("--rows-per-tick", "-r", help="Rows per domain per tick")] = 25,
     interval: Annotated[int, typer.Option("--interval", "-i", help="Seconds between ticks; 0=fire once and exit")] = 300,
     config: Annotated[str, typer.Option("--config", "-c", help="Path to config.yaml")] = DEFAULT_CONFIG,
@@ -262,7 +397,7 @@ def stream(
     dispatcher = SinkDispatcher.from_flag(sink, profile_cfg, full_config)
 
     typer.echo("Loading master cache from existing output...")
-    cache = _load_master_cache(full_config)
+    cache = _load_master_cache(full_config, sink)
     typer.echo(
         f"Streaming {rows_per_tick} rows/domain every {interval}s across "
         f"{len(FACT_DOMAINS)} domains. Ctrl+C to stop."

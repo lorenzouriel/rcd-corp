@@ -53,20 +53,90 @@ services:
       timeout: 5s
       retries: 10
 
-  redis:
-    image: redis:7-alpine
-    container_name: rcd_redis
-    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:-rcd}"]
-    ports:
-      # - "${REDIS_BIND:-127.0.0.1}:${REDIS_PORT:-6379}:6379"
-      - "${REDIS_PORT:-6379}:6379"
+  # --- Observability stack: destination for the OTel-routed tables ---------
+  # errors / security_events / app_logs -> logs    -> Loki
+  # api_requests / deployments          -> traces  -> Tempo
+  # machine_telemetry                   -> metrics -> Prometheus
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.115.1
+    container_name: rcd_otel_collector
+    command: ["--config=/etc/otel/config.yaml"]
+    depends_on:
+      loki:
+        condition: service_started
+      tempo:
+        condition: service_started
+      prometheus:
+        condition: service_started
     volumes:
-      - rcd_redisdata:/data
+      - ./docker/otel-collector-config.yaml:/etc/otel/config.yaml:ro
+    ports:
+      # - "${OTLP_GRPC_BIND:-127.0.0.1}:${OTLP_GRPC_PORT:-4317}:4317"
+      - "${OTLP_GRPC_PORT:-4317}:4317"
+      - "${OTLP_HTTP_PORT:-4318}:4318"
     healthcheck:
-      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-rcd}", "--no-auth-warning", "ping"]
-      interval: 5s
+      test: ["CMD", "/otelcol-contrib", "--help"]
+      interval: 10s
       timeout: 5s
-      retries: 10
+      retries: 5
+
+  loki:
+    image: grafana/loki:3.3.2
+    container_name: rcd_loki
+    command: ["-config.file=/etc/loki/config.yaml"]
+    user: root
+    volumes:
+      - ./docker/loki-config.yaml:/etc/loki/config.yaml:ro
+      - rcd_lokidata:/loki
+    ports:
+      - "${LOKI_PORT:-3100}:3100"
+
+  tempo:
+    image: grafana/tempo:2.6.1
+    container_name: rcd_tempo
+    command: ["-config.file=/etc/tempo/tempo.yaml"]
+    user: root
+    volumes:
+      - ./docker/tempo.yaml:/etc/tempo/tempo.yaml:ro
+      - rcd_tempodata:/var/tempo
+    ports:
+      - "${TEMPO_PORT:-3200}:3200"
+
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    container_name: rcd_prometheus
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      # The collector pushes metrics in; Prometheus does not scrape the generator.
+      - "--web.enable-remote-write-receiver"
+      - "--storage.tsdb.retention.time=1y"
+    volumes:
+      - ./docker/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - rcd_promdata:/prometheus
+    ports:
+      - "${PROMETHEUS_PORT:-9090}:9090"
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    container_name: rcd_grafana
+    depends_on:
+      prometheus:
+        condition: service_started
+      loki:
+        condition: service_started
+      tempo:
+        condition: service_started
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_PASSWORD:-rcd}"
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_FEATURE_TOGGLES_ENABLE: traceToMetrics
+    volumes:
+      - ./docker/grafana-datasources.yaml:/etc/grafana/provisioning/datasources/rcd.yaml:ro
+      - rcd_grafanadata:/var/lib/grafana
+    ports:
+      - "${GRAFANA_PORT:-3000}:3000"
 
   sqlserver-init:
     image: mcr.microsoft.com/mssql/server:2025-latest
@@ -112,16 +182,16 @@ services:
         condition: service_completed_successfully
       mongodb:
         condition: service_healthy
-      redis:
-        condition: service_healthy
+      otel-collector:
+        condition: service_started
     environment:
       RCD_POSTGRES_URL: "postgresql+psycopg2://${POSTGRES_USER:-rcd}:${POSTGRES_PASSWORD:-rcd}@postgres:5432/${POSTGRES_DB:-rcd_corp}"
       RCD_SQLSERVER_URL: "mssql+pyodbc://sa:${MSSQL_SA_PASSWORD:-Rcd!Passw0rd}@sqlserver:1433/${POSTGRES_DB:-rcd_corp}?driver=ODBC+Driver+18+for+SQL+Server&TrustServerCertificate=yes"
       RCD_MONGODB_URL: "mongodb://${MONGO_USER:-rcd}:${MONGO_PASSWORD:-rcd}@mongodb:27017/${MONGO_DB:-rcd_corp}?authSource=admin"
-      RCD_REDIS_URL: "redis://:${REDIS_PASSWORD:-rcd}@redis:6379/0"
+      RCD_OTLP_ENDPOINT: "http://otel-collector:4317"
     volumes:
       - ./output:/app/output
-    command: ["generate", "--profile", "${GEN_PROFILE:-demo}", "--seed", "${GEN_SEED:-42}", "--sink", "all"]
+    command: ["generate", "--profile", "${GEN_PROFILE:-demo}", "--seed", "${GEN_SEED:-42}", "--sink", "${GEN_SINK:-native}"]
     profiles:
       - run
 
@@ -162,7 +232,7 @@ services:
       RCD_POSTGRES_URL: "postgresql+psycopg2://${POSTGRES_USER:-rcd}:${POSTGRES_PASSWORD:-rcd}@postgres:5432/${POSTGRES_DB:-rcd_corp}"
       RCD_SQLSERVER_URL: "mssql+pyodbc://sa:${MSSQL_SA_PASSWORD:-Rcd!Passw0rd}@sqlserver:1433/${POSTGRES_DB:-rcd_corp}?driver=ODBC+Driver+18+for+SQL+Server&TrustServerCertificate=yes"
       RCD_MONGODB_URL: "mongodb://${MONGO_USER:-rcd}:${MONGO_PASSWORD:-rcd}@mongodb:27017/${MONGO_DB:-rcd_corp}?authSource=admin"
-      RCD_REDIS_URL: "redis://:${REDIS_PASSWORD:-rcd}@redis:6379/0"
+      RCD_OTLP_ENDPOINT: "http://otel-collector:4317"
     volumes:
       - ./output:/app/output
     command:
@@ -172,7 +242,7 @@ services:
       - "--seed"
       - "${GEN_SEED:-42}"
       - "--sink"
-      - "all"
+      - "${GEN_SINK:-native}"
       - "--rows-per-tick"
       - "${STREAM_ROWS_PER_TICK:-25}"
       - "--interval"
@@ -185,4 +255,7 @@ volumes:
   rcd_pgdata:
   rcd_mssqldata:
   rcd_mongodata:
-  rcd_redisdata:
+  rcd_lokidata:
+  rcd_tempodata:
+  rcd_promdata:
+  rcd_grafanadata:

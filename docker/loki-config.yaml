@@ -1,0 +1,101 @@
+# Loki config for RCD Corp.
+#
+# Single-binary filesystem deployment — this is a lab log store, not a
+# production Loki. The important part is limits_config: `rcd-data generate`
+# backfills up to four years of app_logs/errors/security_events, and Loki
+# rejects samples older than one week by default, which would silently drop
+# almost every record.
+
+auth_enabled: false
+
+server:
+  http_listen_port: 3100
+  grpc_listen_port: 9096
+  log_level: info
+  # The collector batches up to 2000 log records per request.
+  grpc_server_max_recv_msg_size: 33554432
+  grpc_server_max_send_msg_size: 33554432
+
+common:
+  instance_addr: 127.0.0.1
+  path_prefix: /loki
+  storage:
+    filesystem:
+      chunks_directory: /loki/chunks
+      rules_directory: /loki/rules
+  replication_factor: 1
+  ring:
+    kvstore:
+      store: inmemory
+
+schema_config:
+  configs:
+    - from: 2020-01-01
+      store: tsdb
+      object_store: filesystem
+      schema: v13
+      index:
+        prefix: index_
+        period: 24h
+
+ingester:
+  # Two requirements pull in opposite directions here, and both matter:
+  #
+  #  * max_chunk_age sets how far behind a stream's newest entry an out-of-order
+  #    entry may be. A table spans up to a year of backfilled history, so this
+  #    has to stay wide or old rows are rejected as "entry too far behind".
+  #  * But a large max_chunk_age alone keeps everything in one open in-memory
+  #    chunk. Loki serves data older than query_ingesters_within (3h) from the
+  #    store only, so an unflushed chunk full of historical rows is accepted
+  #    and then simply not returned by queries.
+  #
+  # Keeping max_chunk_age wide while flushing aggressively on idle satisfies
+  # both: the generator pushes one burst per table, then goes idle, so chunks
+  # reach the store within a minute and become queryable.
+  max_chunk_age: 8760h
+  chunk_idle_period: 1m
+  chunk_target_size: 1572864
+  chunk_retain_period: 30s
+
+limits_config:
+  # Accept the generator's historical backfill instead of dropping it.
+  reject_old_samples: false
+  reject_old_samples_max_age: 0s
+  # Rows within a table are not strictly time-ordered.
+  unordered_writes: true
+
+  # Promote rcd.table to a stream label so each generated table is its own
+  # Loki stream. Without this, every table shares one stream and the second
+  # table's oldest rows arrive months behind the first's newest and are
+  # dropped as "entry too far behind". Also makes {rcd_table="errors"} work.
+  otlp_config:
+    resource_attributes:
+      ignore_defaults: false
+      attributes_config:
+        - action: index_label
+          attributes:
+            - rcd.table
+  allow_structured_metadata: true
+  # Loki caps a single query at 30 days by default, which makes a year of
+  # backfilled history unqueryable in one go (and silently 400s in Grafana).
+  # 0 = no limit.
+  max_query_length: 0
+  max_query_lookback: 0
+  max_entries_limit_per_query: 100000
+
+  ingestion_rate_mb: 64
+  ingestion_burst_size_mb: 128
+  per_stream_rate_limit: 64MB
+  per_stream_rate_limit_burst: 128MB
+  max_streams_per_user: 0
+  max_global_streams_per_user: 0
+  volume_enabled: true
+
+ruler:
+  storage:
+    type: local
+    local:
+      directory: /loki/rules
+
+analytics:
+  reporting_enabled: false

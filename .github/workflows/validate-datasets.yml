@@ -9,8 +9,32 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  routing-unit-tests:
+    name: routing + otel sink (unit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install rcd-data
+        run: pip install -e .
+
+      # These need no database, no collector and no generated data: they guard
+      # the routing map against drift (including that Postgres routing still
+      # matches the API's tables) and assert the OTLP mapping is timestamp
+      # faithful. Cheap enough to gate everything else on.
+      - name: Validate routing map and OTLP mapping
+        run: python -m pytest rcd_data/tests/test_routing.py rcd_data/tests/test_otel_sink.py -v
+
   generate-and-validate:
-    name: generate (${{ matrix.sink }})
+    name: export (${{ matrix.sink }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -46,7 +70,7 @@ jobs:
         run: python -m pytest rcd_data/tests/test_referential_integrity.py -v
 
   generate-and-validate-postgres:
-    name: generate (postgres)
+    name: export (postgres)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     services:
@@ -97,7 +121,7 @@ jobs:
         run: python -m pytest rcd_data/tests/test_api.py -v
 
   generate-and-validate-sqlserver:
-    name: generate (sqlserver)
+    name: export (sqlserver)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     services:
@@ -159,7 +183,7 @@ jobs:
         run: python -m pytest rcd_data/tests/test_referential_integrity.py -v
 
   generate-and-validate-mongodb:
-    name: generate (mongodb)
+    name: export (mongodb)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     services:
@@ -218,22 +242,44 @@ jobs:
           RCD_OUTPUT_FORMAT: mongodb
         run: python -m pytest rcd_data/tests/test_referential_integrity.py -v
 
-  generate-and-validate-redis:
-    name: generate (redis)
+  generate-and-validate-native:
+    name: native (per-table routing)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     services:
-      redis:
-        image: redis:7-alpine
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: rcd
+          POSTGRES_PASSWORD: rcd
+          POSTGRES_DB: rcd_corp
         ports:
-          - 6379:6379
+          - 5432:5432
         options: >-
-          --health-cmd "redis-cli ping"
+          --health-cmd "pg_isready -U rcd"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
+      mssql:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env:
+          ACCEPT_EULA: Y
+          MSSQL_SA_PASSWORD: RcdCorp!TestPassw0rd
+        ports:
+          - 1433:1433
+      mongodb:
+        image: mongo:7
+        env:
+          MONGO_INITDB_ROOT_USERNAME: rcd
+          MONGO_INITDB_ROOT_PASSWORD: rcd
+        ports:
+          - 27017:27017
     env:
-      RCD_REDIS_URL: "redis://localhost:6379/0"
+      MSSQL_SA_PASSWORD: RcdCorp!TestPassw0rd
+      RCD_POSTGRES_URL: postgresql+psycopg2://rcd:rcd@localhost:5432/rcd_corp
+      RCD_SQLSERVER_URL: "mssql+pyodbc://sa:RcdCorp!TestPassw0rd@localhost:1433/rcd_corp?driver=ODBC+Driver+18+for+SQL+Server&TrustServerCertificate=yes"
+      RCD_MONGODB_URL: "mongodb://rcd:rcd@localhost:27017/rcd_corp?authSource=admin"
+      RCD_OTLP_ENDPOINT: "http://localhost:4317"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -244,18 +290,105 @@ jobs:
           python-version: "3.11"
           cache: pip
 
+      - name: Install ODBC Driver 18 for SQL Server
+        run: |
+          curl -sSL -O https://packages.microsoft.com/config/ubuntu/$(lsb_release -rs)/packages-microsoft-prod.deb
+          sudo dpkg -i packages-microsoft-prod.deb
+          rm packages-microsoft-prod.deb
+          sudo apt-get update
+          sudo ACCEPT_EULA=Y apt-get install -y msodbcsql18 mssql-tools18 unixodbc-dev
+
       - name: Install rcd-data
         run: pip install -e .
 
-      - name: Generate demo dataset (redis)
-        run: rcd-data generate --profile demo --seed 42 --sink redis
+      # Services can't mount repo files (the repo isn't checked out when they
+      # start), so the collector runs as a plain container after checkout.
+      - name: Start OpenTelemetry Collector
+        run: |
+          docker run -d --name otel-collector \
+            -p 4317:4317 \
+            -v "$PWD/docker/otel-collector-ci.yaml:/etc/otel/config.yaml:ro" \
+            otel/opentelemetry-collector-contrib:0.115.1 \
+            --config=/etc/otel/config.yaml
+          for i in $(seq 1 30); do
+            if docker logs otel-collector 2>&1 | grep -q "Everything is ready"; then
+              echo "Collector is ready"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "Collector did not become ready" >&2
+          docker logs otel-collector
+          exit 1
 
-      - name: Validate every table was generated
+      - name: Wait for SQL Server and create database
+        run: |
+          export PATH="$PATH:/opt/mssql-tools18/bin"
+          for i in $(seq 1 30); do
+            if sqlcmd -S localhost -U sa -P "$MSSQL_SA_PASSWORD" -C -Q "SELECT 1" >/dev/null 2>&1; then
+              echo "SQL Server is up"
+              break
+            fi
+            echo "Waiting for SQL Server... ($i)"
+            sleep 2
+          done
+          sqlcmd -S localhost -U sa -P "$MSSQL_SA_PASSWORD" -C -Q "IF DB_ID('rcd_corp') IS NULL CREATE DATABASE rcd_corp;"
+
+      - name: Wait for MongoDB
+        run: |
+          python -c "
+          import time
+          from pymongo import MongoClient
+          from pymongo.errors import PyMongoError
+
+          url = 'mongodb://rcd:rcd@localhost:27017/?authSource=admin'
+          for i in range(30):
+              try:
+                  MongoClient(url, serverSelectionTimeoutMS=2000).admin.command('ping')
+                  print('MongoDB is up')
+                  break
+              except PyMongoError:
+                  print(f'Waiting for MongoDB... ({i})')
+                  time.sleep(2)
+          else:
+              raise SystemExit('MongoDB did not become ready in time')
+          "
+
+      - name: Generate demo dataset (native routing)
+        run: rcd-data generate --profile demo --seed 42 --sink native
+
+      # Asserts each store holds exactly its routed tables — and, crucially,
+      # nothing else. The "nothing else" half is what proves routing removed
+      # the old every-table-to-every-sink duplication.
+      - name: Validate each store holds exactly its routed tables
         env:
-          RCD_SINK: redis
+          RCD_OUTPUT_DIR: ./output
+          RCD_SINK: native
         run: python -m pytest rcd_data/tests/test_output_completeness.py -v
 
-      - name: Validate referential integrity
+      # Parents and children now live in different stores (orders in Postgres,
+      # ticket_messages in MongoDB), so this is a cross-store FK check.
+      - name: Validate referential integrity across stores
         env:
-          RCD_OUTPUT_FORMAT: redis
+          RCD_OUTPUT_DIR: ./output
+          RCD_OUTPUT_FORMAT: native
         run: python -m pytest rcd_data/tests/test_referential_integrity.py -v
+
+      # The API reads the 16 Postgres-routed tables; routing must not break it.
+      - name: Test the Query API (REST + GraphQL)
+        env:
+          RCD_API_KEY: ci-test-key
+        run: python -m pytest rcd_data/tests/test_api.py -v
+
+      # stream has to rebuild its FK cache from Postgres, not from files.
+      - name: Smoke-test streaming under routing
+        run: rcd-data stream --profile demo --seed 42 --sink native --rows-per-tick 5 --interval 0
+
+      - name: Confirm the collector accepted the telemetry
+        if: always()
+        run: |
+          docker logs otel-collector 2>&1 | tail -40
+          if docker logs otel-collector 2>&1 | grep -qiE "error|refused"; then
+            echo "Collector reported errors" >&2
+            exit 1
+          fi

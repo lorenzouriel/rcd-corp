@@ -4,7 +4,11 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-Python CLI that generates realistic, interconnected operational data for **RCD (Real Company Data) Corp**, a fictional mid-to-large enterprise, across **10 business domains** and **50+ tables**, writing to **CSV**, **Parquet**, **JSONL**, **XLSX**, **Postgres**, **SQL Server**, **MongoDB**, and **Redis** — including live streaming into every one of them. A **REST + GraphQL query API** (`rcd-data serve`) sits on top of the Postgres sink for querying the generated data directly.
+Python CLI that generates realistic, interconnected operational data for **RCD (Real Company Data) Corp**, a fictional mid-to-large enterprise, across **10 business domains** and **50+ tables**.
+
+Each table is written **once, to the store that suits its nature** — relational tables to **Postgres** and **SQL Server**, document-shaped data to **MongoDB**, vendor-style feeds to **CSV/XLSX/Parquet** files, and logs, traces and metrics to an **OpenTelemetry** pipeline (Loki/Tempo/Prometheus). The result is a believable heterogeneous source landscape from one command, rather than eight copies of the same rows. See [Sink routing](#sink-routing).
+
+Live streaming appends into every destination, and a **REST + GraphQL query API** (`rcd-data serve`) sits on top of the Postgres tables.
 ```
 RCD Corp — founded 2008, HQ São Paulo (BR), offices in Mexico City, Lisbon, Miami
 ~4,200 employees · ~$1.2B annual revenue · Ticker: RCDC
@@ -15,14 +19,17 @@ RCD Corp — founded 2008, HQ São Paulo (BR), offices in Mexico City, Lisbon, M
 # Install
 pip install -e .
 
-# Generate demo data (~10k rows/fact table) → Parquet
+# Generate demo data (~10k rows/fact table), each table routed to its own store
+rcd-data generate --profile demo --seed 42 --sink native
+
+# Show where every table gets written
+rcd-data info
+
+# Export every table to one format instead (no routing)
 rcd-data generate --profile demo --seed 42 --sink parquet
 
-# Generate standard data (~1M orders) → all sinks
-rcd-data generate --profile standard --sink all
-
 # Generate only social media and support domains
-rcd-data generate --profile demo --only social_media,support --sink csv
+rcd-data generate --profile demo --only social_media,support --sink native
 
 # Stream live batches — appends 25 rows/domain every 5 min to every active sink
 # (files AND databases, if configured — see the stream options table below)
@@ -72,14 +79,29 @@ rcd-data generate --profile demo --sink mongodb
 ```
 One collection per table; `generate` drops and refills each collection, `stream` inserts.
 
-### With Redis (docker-compose)
+### With the observability stack (docker-compose)
+The log-, trace- and metric-shaped tables are exported over OTLP to an
+OpenTelemetry Collector, which fans them out to Loki, Tempo and Prometheus.
 ```bash
-docker compose up -d redis
-export RCD_REDIS_URL="redis://:rcd@localhost:6379/0"
-$env:RCD_REDIS_URL="redis://:rcd@localhost:6379/0"
-rcd-data generate --profile demo --sink redis
+docker compose up -d otel-collector loki tempo prometheus grafana
+export RCD_OTLP_ENDPOINT="http://localhost:4317"
+$env:RCD_OTLP_ENDPOINT="http://localhost:4317"
+rcd-data generate --profile demo --sink otel
 ```
-Each table becomes a Redis Stream (`rcd:{table}`), one JSON-encoded entry per row, capped at `RCD_REDIS_STREAM_MAXLEN` (default 100,000, approximate trim) — a bounded recent-window sink, not full historical storage like the other sinks.
+Then open Grafana at http://localhost:3000 (anonymous viewer access is on;
+admin password is `GRAFANA_PASSWORD`, default `rcd`). All three datasources
+are pre-provisioned:
+
+| Signal | Tables | Where to look |
+|---|---|---|
+| Logs | `errors`, `security_events`, `app_logs`¹ | Loki — `{rcd_table="errors"}` |
+| Traces | `api_requests`¹, `deployments` | Tempo — `{resource.service.name="rcd-data"}` |
+| Metrics | `machine_telemetry`¹ | Prometheus — `machine_temperature_celsius` |
+
+¹ `loadtest` profile only.
+
+Each table becomes its own Loki stream (`rcd_table` label), and records keep
+their original event timestamps rather than being stamped at ingestion.
 
 ### Docker (full end-to-end)
 ```bash
@@ -87,12 +109,85 @@ docker compose --profile run up --build
 ```
 
 ### Running as a standing service (home lab / Tailscale)
-Turns this into a standing service: generate once into every sink, then keep
-`rcd-data stream` appending to all of them (files + all four databases)
-continuously. Database access is over [Tailscale](https://tailscale.com)
+Turns this into a standing service: generate once across every store, then keep
+`rcd-data stream` appending to all of them (files, Postgres, SQL Server,
+MongoDB and the OTel pipeline) continuously. Database access is over [Tailscale](https://tailscale.com)
 rather than a public port — no router/firewall exposure at all. See
 [DEPLOY.md](docs/DEPLOY.md) for the full runbook. Built on the `streamer` service
 in `docker-compose.yml` and `.env.example`.
+
+## Sink routing
+
+`--sink native` (the default) writes each table **once**, to the destination
+that suits its nature. One run therefore produces a believable heterogeneous
+source landscape — the kind of thing a real company accumulates — instead of
+the same rows duplicated into every sink.
+
+The map lives in [`rcd_data/routing.py`](rcd_data/routing.py) and is the single
+source of truth; `rcd-data info` prints it, and a unit test fails if a table is
+ever added without a route.
+
+| Destination | Tables | Why these |
+|---|---|---|
+| **Postgres** (16) | `campaigns`, `customers`, `employees`, `invoices`, `leads`, `order_items`, `orders`, `payments`, `products`, `purchase_orders`, `returns`, `shipments`, `stores`, `suppliers`, `tickets`, `warehouses` | "RCD Commerce Platform" — the OLTP system of record: FK-dense, needs integrity, point-in-time updates |
+| **SQL Server** (9) | `attendance`, `expenses`, `maintenance_events`, `performance_reviews`, `production_runs`, `quality_checks`, `rcd_card_transactions`, `stock_movements`, `transactions` | "RCD ERP" — the legacy Microsoft-shop finance ledger, plant floor (MES) and HCM |
+| **MongoDB** (13) | `call_center_calls`, `community_forum_posts`, `engagement_surveys`, `influencer_partnerships`, `influencer_posts`, `reviews`, `social_accounts`, `social_comments`, `social_dms`, `social_mentions`, `social_metrics`, `social_posts`, `ticket_messages` | Document-shaped: free-text, nested, conversational and social payloads |
+| **CSV** (3) | `fx_rates`, `recruitment_pipeline`, `training_records` | Flat-file feeds that really do arrive as files: a rate provider, an LMS, an ATS |
+| **XLSX** (2) | `budgets`, `social_ad_spend` | Spreadsheets a human maintains: Finance's planning workbook, the agency's spend sheet |
+| **Parquet** (6) | `ab_test_exposures`, `campaign_events`, `email_events`, `inventory_snapshots`, `shopping_cart_events`, `web_sessions` | High-volume, append-only, flat event streams → columnar |
+| **OTel** (6) | `api_requests`¹, `app_logs`¹, `deployments`, `errors`, `machine_telemetry`¹, `security_events` | Logs, traces and metrics belong in an observability pipeline, not a table |
+
+¹ `loadtest` profile only.
+
+**Per-source reference:** [`docs/sources/`](docs/sources/) documents every
+table in detail — what each one produces, when the rows appear (backfill
+window, streaming cadence, per-tick volume), the full schema with value
+distributions, and the quirks worth knowing before you build on it. One
+document per source: [Postgres](docs/sources/postgres.md) ·
+[SQL Server](docs/sources/sqlserver.md) · [MongoDB](docs/sources/mongodb.md) ·
+[Parquet](docs/sources/parquet.md) · [CSV](docs/sources/csv.md) ·
+[XLSX](docs/sources/xlsx.md) · [OTel](docs/sources/otel.md).
+
+Postgres gets **exactly** the 16 tables the [Query API](#query-api) serves, and
+SQL Server deliberately shares none of them: this is a split by system of
+record, not a mirror, so joining across the two is part of the exercise. A test
+asserts the Postgres route set still equals the API's tables, so routing can't
+silently break `rcd-data serve`.
+
+### Routing vs. exporting
+
+The two modes answer different questions, and both are supported:
+
+```bash
+# "Give me a realistic source landscape"  → each table once, in its own store
+rcd-data generate --profile demo --sink native
+
+# "Give me the whole dataset as Parquet"  → all 52 tables in one format
+rcd-data generate --profile demo --sink parquet
+```
+
+Every explicit sink flag (`csv`, `parquet`, `jsonl`, `xlsx`, `postgres`,
+`sqlserver`, `mongodb`, `otel`, `all`) still writes **all 52 tables** to that
+one target, exactly as before. So if you were using `--sink parquet` for a
+complete dataset, nothing changes — reach for `native` only when you want the
+split. JSONL is export-only and is not a routing destination.
+
+### Cross-store referential integrity
+
+Because parents and children now live in different stores (`orders` in
+Postgres, `ticket_messages` in MongoDB), the FK checks became genuinely
+cross-store — which is the main reason to trust the split:
+
+```bash
+# Reads each table from its routed home and asserts zero orphan FKs
+RCD_OUTPUT_FORMAT=native pytest rcd_data/tests/test_referential_integrity.py -v
+
+# Asserts each store holds exactly its routed tables — and nothing else
+RCD_SINK=native pytest rcd_data/tests/test_output_completeness.py -v
+```
+
+The "nothing else" half matters: it's what proves routing actually removed the
+duplication rather than just adding a new destination.
 
 ## CLI Reference
 ```
@@ -108,7 +203,7 @@ rcd-data serve    [OPTIONS]
 |--------|---------|-------------|
 | `--profile` | `demo` | Volume profile: `demo` · `standard` · `loadtest` |
 | `--seed` | `42` | Random seed — same seed = identical output |
-| `--sink` | `parquet` | Output sink: `csv` · `parquet` · `jsonl` · `xlsx` · `postgres` · `sqlserver` · `mongodb` · `redis` · `all` |
+| `--sink` | `native` | `native` routes each table to its own store ([see below](#sink-routing)). Or export everything to one target: `csv` · `parquet` · `jsonl` · `xlsx` · `postgres` · `sqlserver` · `mongodb` · `otel` · `all` |
 | `--only` | (all) | Comma-separated domain list to generate selectively |
 | `--config` | built-in | Path to a custom `config.yaml` |
 
@@ -120,7 +215,7 @@ Requires a prior `generate` run — reads the existing output to rebuild dimensi
 |--------|---------|-------------|
 | `--profile` | `demo` | Profile to use for FK pool sizing |
 | `--seed` | `42` | Base seed; tick N uses `seed + N` to avoid duplicate PKs |
-| `--sink` | `parquet` | Output sink: `csv` · `parquet` · `jsonl` · `xlsx` · `postgres` · `sqlserver` · `mongodb` · `redis` · `all` |
+| `--sink` | `native` | `native` routes each table to its own store ([see below](#sink-routing)). Or export everything to one target: `csv` · `parquet` · `jsonl` · `xlsx` · `postgres` · `sqlserver` · `mongodb` · `otel` · `all` |
 | `--rows-per-tick` | `25` | Approximate rows per domain per tick |
 | `--interval` | `300` | Seconds between ticks; `0` = fire once and exit |
 | `--config` | built-in | Path to a custom `config.yaml` |
@@ -144,7 +239,7 @@ rcd-data stream --profile demo --seed 42 --sink all --interval 300
 | Option | Default | Description |
 |--------|---------|-------------|
 | `--output` | `./output` | Path to generated output root |
-| `--format` | `parquet` | Format to validate: `parquet` · `csv` |
+| `--format` | `native` | Where to read tables from: `native` (each table from its routed store — a cross-store check) · `parquet` · `csv` · `jsonl` · `xlsx` · `postgres` · `sqlserver` · `mongodb` |
 
 ### `serve` options
 | Option | Default | Description |
@@ -250,11 +345,18 @@ output/
 
 Parquet consumers (`pd.read_parquet(dir)`, DuckDB, Spark) automatically read all files in a table directory, so historical and streamed rows are always combined.
 
-If `--sink` includes `postgres`/`sqlserver`, `stream` appends directly into those tables too (plain `INSERT`, no dedup/upsert) — same growth model as the files, just rows instead of new files. There's no retention/pruning built in for any sink yet, so long-running `stream` deployments grow disk (and DB size) without bound; see [DEPLOY.md](docs/DEPLOY.md)'s ongoing-operations section.
+> **Gotcha:** re-running `generate` rewrites `data.parquet` but does **not** delete `stream_*.parquet` files from earlier `stream` runs. Since readers pick up every file in the directory, those stale rows survive the regenerate and can show up as orphan FKs against freshly regenerated parents. If you've streamed into a directory and then regenerate, clear the table directories first.
+
+If `--sink` is `native` (or includes `postgres`/`sqlserver`), `stream` appends directly into those tables too (plain `INSERT`, no dedup/upsert) — same growth model as the files, just rows instead of new files. There's no retention/pruning built in for any sink yet, so long-running `stream` deployments grow disk (and DB size) without bound; see [DEPLOY.md](docs/DEPLOY.md)'s ongoing-operations section.
 
 **MongoDB:** one collection per table. `generate` drops and refills each collection (`if_exists="replace"` equivalent); `stream` inserts new documents. No dedup/upsert, same as the relational DB sinks.
 
-**Redis:** each table is a Redis Stream (`rcd:{table}`, `XADD`), one JSON-encoded entry per row in a single `data` field — this is the one sink that is *not* full historical storage: streams are capped at `RCD_REDIS_STREAM_MAXLEN` (default 100,000, approximate trim), so `generate`'s replace semantics are delete-then-refill, and long-running `stream` deployments self-trim instead of growing unbounded like the other sinks.
+**OTel:** the one sink with no replace semantics at all — telemetry is inherently append-only, so `append=False` doesn't mean "delete first" (there is nothing to delete; the collector and its backends own retention). Records carry their original event timestamps, so `generate` genuinely backfills history rather than stamping everything at ingestion. Two consequences worth knowing:
+
+- Backends built for a recent window will reject or hide data too far behind a stream's head. The configs in `docker/` are tuned to accept the backfill (Loki's `max_chunk_age` with a short `chunk_idle_period`, Prometheus's `out_of_order_time_window`); point the sink at your own collector and you may need the same.
+- `RCD_OTEL_MAX_ROWS` (default 250,000) caps rows per table, keeping the most recent window and warning when it trims. The `loadtest` profile emits millions of log rows, and pushing all of them over OTLP is far slower than writing Parquet. Set `0` to disable.
+
+If no collector is listening, the sink logs a warning and reports `rows=0` rather than aborting a run that has already written the other 49 tables.
 
 **XLSX caveat:** Excel caps a sheet at 1,048,576 rows — tables that exceed it get silently truncated with a warning, so XLSX is realistically only usable at the `demo` profile. Under `stream`, the XLSX sink also does a full read-modify-rewrite of the file on every tick, which gets slower as the file grows — avoid it for long-running streams at anything beyond `demo` scale.
 
@@ -457,7 +559,7 @@ rcd_data/
 │   ├── postgres_sink.py     # SQLAlchemy + psycopg2; append=True → INSERT, else replace
 │   ├── sqlserver_sink.py    # SQLAlchemy + pyodbc (ODBC Driver 18); append=True → INSERT, else replace
 │   ├── mongodb_sink.py      # pymongo; one collection per table; append=True → insert, else drop+insert
-│   └── redis_sink.py        # redis-py; one capped Stream (XADD) per table; append=True → add, else delete+refill
+│   └── otel_sink.py         # OTLP/gRPC; logs/spans/metrics; append-only, timestamp-faithful
 ├── api/                     # Query API — REST + GraphQL over the postgres sink
 │   ├── db.py                # engine/session factory (RCD_POSTGRES_URL, same convention as postgres_sink.py)
 │   ├── auth.py               # X-API-Key dependency shared by both REST and GraphQL
@@ -471,7 +573,7 @@ rcd_data/
     ├── test_referential_integrity.py
     ├── test_output_completeness.py   # fails (not skips) on a missing/empty expected table
     ├── test_api.py                    # REST/GraphQL parity, auth, pagination, N+1 guard — real Postgres
-    └── _sink_helpers.py               # shared DB/Mongo/Redis client helpers for the test modules above
+    └── _sink_helpers.py               # routing-aware table loaders shared by the test modules above
 ```
 
-Deployment-related files live outside `rcd_data/`: [DEPLOY.md](docs/DEPLOY.md) (home-lab/Tailscale runbook), `docker-compose.yml` (`generator` + `streamer` + `api` services, gated behind `--profile run`), `.env.example`, and `.github/workflows/validate-datasets.yml` (CI: generates + validates against every sink, including real Postgres/SQL Server/MongoDB/Redis service containers).
+Deployment-related files live outside `rcd_data/`: [DEPLOY.md](docs/DEPLOY.md) (home-lab/Tailscale runbook), `docker-compose.yml` (`generator` + `streamer` + `api` services, gated behind `--profile run`), `docker/` (OTel Collector, Loki, Tempo, Prometheus and Grafana configs), `.env.example`, and `.github/workflows/validate-datasets.yml` (CI: validates the routing map as a unit test, then generates and validates against real Postgres/SQL Server/MongoDB/collector service containers in both `native` and export modes).

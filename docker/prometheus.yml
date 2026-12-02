@@ -1,0 +1,31 @@
+# Prometheus config for RCD Corp.
+#
+# Prometheus here is a *sink*, not a scraper: the OTel Collector pushes
+# machine_telemetry gauges in via remote-write (enabled by the
+# --web.enable-remote-write-receiver flag in docker-compose.yml).
+#
+# `rcd-data generate` backfills historical telemetry, so samples arrive with
+# timestamps well outside Prometheus's default in-order-only ingestion window.
+# out_of_order_time_window accepts them; raise it further if you backfill the
+# `loadtest` profile's full four-year range.
+
+global:
+  scrape_interval: 30s
+  evaluation_interval: 30s
+  external_labels:
+    source: rcd-corp
+
+storage:
+  tsdb:
+    out_of_order_time_window: 1y
+
+scrape_configs:
+  # Self-monitoring, plus the collector's own internal metrics — useful for
+  # confirming that exports are landing rather than being silently dropped.
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  - job_name: otel-collector
+    static_configs:
+      - targets: ["otel-collector:8888"]

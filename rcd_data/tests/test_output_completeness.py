@@ -1,179 +1,137 @@
 """Output-completeness tests for RCD Corp generated data.
 
 Unlike test_referential_integrity.py (which skips missing tables), these
-tests FAIL when an expected table's output file is missing or empty — the
-goal is to catch a generator silently dropping a table, or a sink failing
-to write one, before it ships.
+tests FAIL when an expected table's output is missing or empty — the goal is
+to catch a generator silently dropping a table, or a sink failing to write
+one, before it ships.
+
+Two modes, selected by ``RCD_SINK``:
+
+``RCD_SINK=native``
+    Per-table routing. Each destination must hold **exactly** the tables
+    routed to it — nothing missing, and nothing extra. The "nothing extra"
+    half is what proves routing actually removed the old fan-out duplication.
+
+``RCD_SINK=csv|parquet|jsonl|xlsx|postgres|sqlserver|mongodb``
+    Export mode, where every table goes to that one target, so every table
+    must be present there.
 
 Run after generation:
-    RCD_OUTPUT_DIR=./output RCD_SINK=parquet \
+
+    RCD_OUTPUT_DIR=./output RCD_SINK=native \
         python -m pytest rcd_data/tests/test_output_completeness.py -v
 """
 from __future__ import annotations
 
 import os
-from pathlib import Path
 
-import pandas as pd
 import pytest
 
-from ._sink_helpers import REDIS_STREAM_PREFIX, get_db_engine, get_mongo_db, get_redis_client
+from ..routing import (
+    LOADTEST_ONLY,
+    STANDARD_TABLES,
+    Destination,
+    destination_for,
+    tables_for,
+)
+from ._sink_helpers import (
+    UNREADABLE_DESTINATIONS,
+    existing_tables_in,
+    output_dir,
+    row_count_from,
+)
 
-OUTPUT_DIR = Path(os.environ.get("RCD_OUTPUT_DIR", "./output"))
-SINK = os.environ.get("RCD_SINK", "parquet")
+OUTPUT_DIR = output_dir()
+SINK = os.environ.get("RCD_SINK", "native")
 
-# Tables produced by `rcd-data generate` for every profile except `loadtest`.
-# machine_telemetry / app_logs / api_requests are only emitted via
-# generate_chunked(), which main.py invokes solely when profile == "loadtest"
-# — they're intentionally excluded from this default table list.
-EXPECTED_TABLES = sorted([
-    # master data
-    "customers", "products", "employees", "suppliers", "stores", "warehouses", "fx_rates",
-    # sales
-    "orders", "order_items", "payments", "web_sessions", "shopping_cart_events",
-    # finance
-    "invoices", "transactions", "expenses", "budgets", "rcd_card_transactions",
-    # marketing
-    "campaigns", "campaign_events", "email_events", "leads", "ab_test_exposures",
-    # social media
-    "social_accounts", "social_posts", "social_metrics", "social_comments", "social_mentions",
-    "social_dms", "influencer_partnerships", "influencer_posts", "community_forum_posts",
-    "reviews", "social_ad_spend",
-    # supply chain
-    "shipments", "inventory_snapshots", "purchase_orders", "stock_movements", "returns",
-    # manufacturing
-    "production_runs", "quality_checks", "maintenance_events",
-    # hr
-    "attendance", "performance_reviews", "training_records", "recruitment_pipeline",
-    "engagement_surveys",
-    # support
-    "tickets", "ticket_messages", "call_center_calls",
-    # observability
-    "errors", "deployments", "security_events",
-])
+#: Tables every profile produces, sorted for stable parametrize ids.
+EXPECTED_TABLES = sorted(STANDARD_TABLES)
 
-LOADTEST_ONLY_TABLES = {"machine_telemetry", "app_logs", "api_requests"}
+#: OTel-routed tables leave over OTLP and are owned by the collector, so this
+#: process can't read them back. Covered by the collector's own export
+#: counters instead (see the verification steps in the README).
+_UNREADABLE_TABLES = {
+    t for t in STANDARD_TABLES if destination_for(t) in UNREADABLE_DESTINATIONS
+}
 
-_SINK_DIRS = {"csv": "csv", "parquet": "parquet", "jsonl": "jsonl", "xlsx": "xlsx"}
-_DB_SINKS = {"postgres", "sqlserver"}
-_NOSQL_SINKS = {"mongodb", "redis"}
+#: (table, destination) pairs that `--sink native` must have written AND that
+#: the test can verify by reading the store back.
+NATIVE_CHECKS = sorted(
+    (table, destination_for(table).value)
+    for table in STANDARD_TABLES
+    if table not in _UNREADABLE_TABLES
+)
 
-
-def _table_path(table: str) -> Path:
-    if SINK not in _SINK_DIRS:
-        pytest.skip(f"No file-based completeness check for sink '{SINK}'")
-    sink_dir = OUTPUT_DIR / _SINK_DIRS[SINK]
-    if SINK == "parquet":
-        return sink_dir / table / "data.parquet"
-    return sink_dir / f"{table}.{SINK}"
+#: Destinations that hold at least one readable standard table.
+READABLE_DESTINATIONS = sorted(
+    {
+        dest.value
+        for dest in Destination
+        if dest not in UNREADABLE_DESTINATIONS
+        and tables_for(dest, include_loadtest=False)
+    }
+)
 
 
-def _row_count(path: Path) -> int:
-    if SINK == "parquet":
-        return len(pd.read_parquet(path))
-    if SINK == "csv":
-        return len(pd.read_csv(path))
-    if SINK == "jsonl":
-        with open(path, encoding="utf-8") as f:
-            return sum(1 for line in f if line.strip())
-    if SINK == "xlsx":
-        return len(pd.read_excel(path))
-    raise ValueError(f"Unsupported RCD_SINK '{SINK}'")
+def _require_native() -> None:
+    if SINK != "native":
+        pytest.skip(f"routing checks only apply to RCD_SINK=native (got '{SINK}')")
 
 
-def _db_row_count(table: str) -> int | None:
-    """Return the row count for `table` in the DB sink, or None if it doesn't exist."""
-    from sqlalchemy import inspect, text
-
-    engine = get_db_engine(SINK)
-    if not inspect(engine).has_table(table):
-        return None
-    open_q, close_q = ('"', '"') if SINK == "postgres" else ("[", "]")
-    with engine.connect() as conn:
-        return conn.execute(text(f"SELECT COUNT(*) FROM {open_q}{table}{close_q}")).scalar()
+def _require_export() -> None:
+    if SINK == "native":
+        pytest.skip("export-mode checks don't apply to RCD_SINK=native")
 
 
-def _nosql_row_count(table: str) -> int | None:
-    """Return the row count for `table` in the mongodb/redis sink, or None if missing."""
-    if SINK == "mongodb":
-        count = get_mongo_db()[table].estimated_document_count()
-        return count if count > 0 else None
-    if SINK == "redis":
-        count = get_redis_client().xlen(f"{REDIS_STREAM_PREFIX}{table}")
-        return count if count > 0 else None
-    raise ValueError(f"Unsupported RCD_SINK '{SINK}'")
+class TestNativeRouting:
+    """Each table landed in its one routed destination."""
+
+    @pytest.mark.parametrize("table,dest", NATIVE_CHECKS, ids=lambda v: v)
+    def test_routed_table_exists_and_is_non_empty(self, table: str, dest: str):
+        _require_native()
+        rows = row_count_from(table, dest)
+        assert rows is not None, (
+            f"Missing table '{table}' in its routed destination '{dest}'. "
+            "Did `rcd-data generate --sink native` run, and is the matching "
+            "RCD_*_URL env var set?"
+        )
+        assert rows > 0, f"'{table}' exists in '{dest}' but has zero rows"
+
+    @pytest.mark.parametrize("dest", READABLE_DESTINATIONS)
+    def test_destination_holds_only_its_routed_tables(self, dest: str):
+        """The anti-duplication check: no store may hold another's tables."""
+        _require_native()
+        found = existing_tables_in(dest) - LOADTEST_ONLY
+        allowed = tables_for(dest)
+        extra = found - allowed
+        assert not extra, (
+            f"'{dest}' holds {sorted(extra)}, which routing does not assign to it. "
+            "Either the routing map in rcd_data/routing.py disagrees with the "
+            "dispatcher, or this store still has data from an earlier "
+            "fan-out run — drop it and regenerate."
+        )
 
 
-class TestAllDatasetsGenerated:
+class TestExportSink:
+    """Export mode still writes every table to the single named target."""
+
     @pytest.mark.parametrize("table", EXPECTED_TABLES)
     def test_table_exists_and_is_non_empty(self, table: str):
-        if SINK in _DB_SINKS:
-            rows = _db_row_count(table)
-            assert rows is not None, f"Missing table '{table}' in {SINK} database"
-            assert rows > 0, f"'{table}' in {SINK} database has zero rows"
-            return
-
-        if SINK in _NOSQL_SINKS:
-            rows = _nosql_row_count(table)
-            assert rows is not None, f"Missing or empty table '{table}' in {SINK} sink"
-            return
-
-        path = _table_path(table)
-        assert path.exists(), f"Missing output for '{table}' at {path} (sink={SINK})"
-        rows = _row_count(path)
-        assert rows > 0, f"'{table}' output at {path} has zero rows (sink={SINK})"
+        _require_export()
+        if SINK == "otel":
+            pytest.skip("OTel output is not readable back from this process")
+        rows = row_count_from(table, SINK)
+        assert rows is not None, f"Missing table '{table}' in {SINK} output"
+        assert rows > 0, f"'{table}' in {SINK} output has zero rows"
 
     def test_output_has_no_untracked_tables(self):
-        """Catches the inverse failure: a stray/renamed table this list wasn't updated for."""
-        if SINK in _DB_SINKS:
-            from sqlalchemy import inspect
-
-            engine = get_db_engine(SINK)
-            found = set(inspect(engine).get_table_names())
-            found -= LOADTEST_ONLY_TABLES
-            extra = found - set(EXPECTED_TABLES)
-            assert not extra, (
-                f"Unexpected tables in {SINK} database not tracked in EXPECTED_TABLES: "
-                f"{sorted(extra)}. Update EXPECTED_TABLES in this test if this is intentional."
-            )
-            return
-
-        if SINK == "mongodb":
-            found = set(get_mongo_db().list_collection_names())
-            found -= LOADTEST_ONLY_TABLES
-            extra = found - set(EXPECTED_TABLES)
-            assert not extra, (
-                f"Unexpected collections in mongodb not tracked in EXPECTED_TABLES: "
-                f"{sorted(extra)}. Update EXPECTED_TABLES in this test if this is intentional."
-            )
-            return
-
-        if SINK == "redis":
-            client = get_redis_client()
-            keys = client.scan_iter(match=f"{REDIS_STREAM_PREFIX}*", _type="stream")
-            found = {k[len(REDIS_STREAM_PREFIX):] for k in keys}
-            found -= LOADTEST_ONLY_TABLES
-            extra = found - set(EXPECTED_TABLES)
-            assert not extra, (
-                f"Unexpected streams in redis not tracked in EXPECTED_TABLES: "
-                f"{sorted(extra)}. Update EXPECTED_TABLES in this test if this is intentional."
-            )
-            return
-
-        if SINK not in _SINK_DIRS:
-            pytest.skip(f"No file-based completeness check for sink '{SINK}'")
-        sink_dir = OUTPUT_DIR / _SINK_DIRS[SINK]
-        if not sink_dir.exists():
-            pytest.skip(f"Sink directory not found: {sink_dir}")
-
-        if SINK == "parquet":
-            found = {p.name for p in sink_dir.iterdir() if p.is_dir()}
-        else:
-            found = {p.stem for p in sink_dir.glob(f"*.{SINK}")}
-
-        found -= LOADTEST_ONLY_TABLES
-        extra = found - set(EXPECTED_TABLES)
+        """Catches the inverse failure: a stray/renamed table routing missed."""
+        _require_export()
+        if SINK == "otel":
+            pytest.skip("OTel output is not readable back from this process")
+        found = existing_tables_in(SINK) - LOADTEST_ONLY
+        extra = found - STANDARD_TABLES
         assert not extra, (
-            f"Unexpected tables in {SINK} output not tracked in EXPECTED_TABLES: {sorted(extra)}. "
-            "Update EXPECTED_TABLES in this test if this is an intentional new table."
+            f"Unexpected tables in {SINK} output not known to rcd_data.routing: "
+            f"{sorted(extra)}. Add them to TABLE_ROUTES if this is intentional."
         )
