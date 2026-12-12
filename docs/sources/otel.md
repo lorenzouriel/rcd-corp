@@ -290,6 +290,32 @@ ordered.
 { span.url.path = "/api/v1/orders" && duration > 500ms }
 ```
 
+Searching backdated spans depends on three settings in
+[docker/tempo.yaml](../../docker/tempo.yaml), all of which have to be widened
+from their defaults or the queries above silently return nothing:
+
+| Setting | Default | Here | Why |
+|---|---|---|---|
+| `storage.trace.wal.ingestion_time_range_slack` | `2m` | `87600h` | **The important one.** Tempo replaces a span's timestamp with the *ingest* time when it falls outside `now ± slack`. The block's bounds then say "today" while its spans say 2025, and no search window can match both: a 2025 window skips the block, a today window loads it and filters every trace out. |
+| `query_frontend.search.max_duration` | `168h` | `0` (no cap) | A search window spanning the generated history is longer than a week, and the default rejects it with HTTP 400. |
+| `storage.trace.blocklist_poll` | `5m` | `1m` | A flushed block is invisible to the querier until the next poll. |
+
+Two consequences worth internalising, because both look like data loss:
+
+**Lookup by trace ID always works, search lags.** `GET /api/traces/<id>`
+ignores time ranges entirely, so a trace can be retrievable by ID while
+search finds nothing — which is exactly how the slack misconfiguration hides
+itself. When a search comes back empty, check `total_blocks` in Tempo's log:
+`0` means no block matched the window, not that no trace matched the query.
+
+**A span is not searchable the moment it is sent.** It has to land in the head
+block, be cut (`ingester.max_block_duration`, 5m), be flushed, and then be
+picked up by a blocklist poll. Expect up to a couple of minutes before a
+freshly written span appears in search, and `POST /flush` to hurry the cut
+along. Spans written while `ingestion_time_range_slack` was still at its
+default keep their ingest-stamped block bounds and stay unsearchable
+permanently — clear the volume and re-generate if you need that history back.
+
 ---
 
 # Metrics
