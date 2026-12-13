@@ -15,11 +15,13 @@ from ..routing import (
     FILE_DESTINATIONS,
     KNOWN_TABLES,
     LOADTEST_ONLY,
+    RELATIONAL_TABLES,
     STANDARD_TABLES,
     TABLE_ROUTES,
     Destination,
     describe_routes,
     destination_for,
+    destinations_for,
     destinations_in_use,
     tables_for,
     validate_routes,
@@ -30,24 +32,16 @@ class TestRoutingMapIntegrity:
     def test_map_is_valid(self):
         validate_routes()
 
-    def test_every_table_has_exactly_one_destination(self):
+    def test_every_table_has_the_homes_it_declares(self):
         for table in KNOWN_TABLES:
-            dest = destination_for(table)
-            assert dest is not None, f"'{table}' has no destination"
-            owners = [d for d in Destination if table in tables_for(d)]
-            assert owners == [dest], (
-                f"'{table}' is claimed by {[d.value for d in owners]}; "
-                "each table must have exactly one home"
-            )
+            homes = destinations_for(table)
+            assert homes, f"'{table}' has no destination"
+            assert homes[0] == destination_for(table)
+            assert {d for d in Destination if table in tables_for(d)} == set(homes)
 
-    def test_destination_table_sets_are_disjoint(self):
-        seen: dict[str, str] = {}
-        for dest in Destination:
-            for table in tables_for(dest):
-                assert table not in seen, (
-                    f"'{table}' routed to both '{seen[table]}' and '{dest.value}'"
-                )
-                seen[table] = dest.value
+    def test_only_relational_tables_live_in_two_places(self):
+        duplicated = {t for t in KNOWN_TABLES if len(destinations_for(t)) > 1}
+        assert duplicated == RELATIONAL_TABLES
 
     def test_union_of_destinations_covers_every_table(self):
         covered: set[str] = set()
@@ -90,15 +84,14 @@ class TestRoutingContracts:
             if isinstance(cls, type) and getattr(cls, "__tablename__", None)
         }
         assert api_tables, "found no __tablename__s in rcd_data/api/models.py"
-        assert tables_for(Destination.POSTGRES) == api_tables, (
+        assert api_tables <= tables_for(Destination.POSTGRES), (
             "Postgres routing and the API's tables have diverged.\n"
-            f"  routed but not served: {sorted(tables_for(Destination.POSTGRES) - api_tables)}\n"
             f"  served but not routed: {sorted(api_tables - tables_for(Destination.POSTGRES))}"
         )
 
-    def test_postgres_and_sqlserver_do_not_overlap(self):
-        """The two relational stores are a split, not a mirror."""
-        assert not (tables_for(Destination.POSTGRES) & tables_for(Destination.SQLSERVER))
+    def test_both_relational_stores_hold_every_relational_table(self):
+        assert tables_for(Destination.POSTGRES) == RELATIONAL_TABLES
+        assert tables_for(Destination.SQLSERVER) == RELATIONAL_TABLES
 
     def test_high_volume_tables_route_somewhere_that_can_take_them(self):
         """Partitioned/chunked tables must land in Parquet or OTel, not a DB."""
@@ -153,8 +146,8 @@ class TestRouteShape:
 
     def test_table_counts_per_destination(self):
         expected = {
-            Destination.POSTGRES: 16,
-            Destination.SQLSERVER: 9,
+            Destination.POSTGRES: 25,
+            Destination.SQLSERVER: 25,
             Destination.MONGODB: 13,
             Destination.CSV: 3,
             Destination.PARQUET: 6,
@@ -163,7 +156,8 @@ class TestRouteShape:
         }
         actual = {d: len(tables_for(d)) for d in Destination}
         assert actual == expected
-        assert sum(expected.values()) == len(TABLE_ROUTES)
+        # The relational tables are counted twice: once per database.
+        assert sum(expected.values()) == len(TABLE_ROUTES) + len(RELATIONAL_TABLES)
 
     def test_no_table_is_routed_to_a_file_format_it_cannot_represent(self):
         """XLSX caps a sheet at ~1M rows, so only small tables belong there."""

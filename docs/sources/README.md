@@ -7,8 +7,8 @@ store holds, when the rows appear, and the schema of every table.
 
 | Source | Tables | Doc | Role in the fiction |
 |---|---|---|---|
-| PostgreSQL | 16 | [postgres.md](postgres.md) | "RCD Commerce Platform" — OLTP system of record, API-backed |
-| SQL Server | 9 | [sqlserver.md](sqlserver.md) | "RCD ERP" — legacy finance ledger, plant floor, HCM |
+| PostgreSQL | 25 | [postgres.md](postgres.md) | Primary relational dataset, API-backed |
+| SQL Server | 25 | [sqlserver.md](sqlserver.md) | Same schema, its own independent dataset |
 | MongoDB | 13 | [mongodb.md](mongodb.md) | Content, conversations & engagement |
 | Parquet | 6 | [parquet.md](parquet.md) | High-volume append-only flat event streams |
 | CSV | 3 | [csv.md](csv.md) | Vendor and SaaS flat-file drops |
@@ -90,8 +90,8 @@ means depends on the sink:
 
 | Source | `append=False` (generate) | `append=True` (stream) |
 |---|---|---|
-| PostgreSQL | `DROP` + recreate the table | `INSERT` |
-| SQL Server | `DROP` + recreate the table | `INSERT` |
+| PostgreSQL | `DROP` + recreate the table, then add foreign keys | `INSERT`, parents first |
+| SQL Server | `DROP` + recreate the table, then add foreign keys | `INSERT`, parents first |
 | MongoDB | drop the collection, then insert | insert |
 | CSV | overwrite `<table>.csv` | append rows, no header |
 | XLSX | overwrite `<table>.xlsx` | read the sheet, concat, rewrite |
@@ -158,14 +158,19 @@ convention explicitly — see [otel.md](otel.md#timestamps).
 
 ---
 
-## Cross-store referential integrity
+## Referential integrity
 
-Routing splits parents from children, so foreign keys genuinely cross stores:
+Both databases declare primary and foreign keys, defined in
+[rcd_data/schema.py](../../rcd_data/schema.py), and enforce them. Each
+database's dataset is self-contained.
+
+MongoDB, the files and the telemetry reference the **Postgres** dataset's keys,
+where nothing but the tests can enforce them:
 
 ```
 Postgres customers.id  ←  MongoDB social_comments.customer_id
-Postgres orders.id     ←  SQL Server (none)  /  Postgres invoices.order_id
-Postgres products.sku  ←  SQL Server stock_movements.product_sku
+Postgres tickets.id    ←  MongoDB ticket_messages.ticket_id
+Postgres campaigns.id  ←  Parquet email_events.campaign_id
 Postgres employees.id  ←  MongoDB engagement_surveys.employee_id
 ```
 
@@ -174,8 +179,5 @@ Postgres employees.id  ←  MongoDB engagement_surveys.employee_id
 
 ```bash
 RCD_OUTPUT_FORMAT=native python -m pytest rcd_data/tests/test_referential_integrity.py -v
+RCD_OUTPUT_FORMAT=sqlserver python -m pytest rcd_data/tests/test_referential_integrity.py -v
 ```
-
-FK columns hold plain strings; no database-level constraints are created,
-because `pandas.to_sql` emits no FKs. The integrity is in the data, enforced
-by tests rather than by the engine.

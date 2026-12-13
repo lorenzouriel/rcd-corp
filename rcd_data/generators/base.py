@@ -13,7 +13,8 @@ import structlog
 import yaml
 from pydantic import BaseModel
 
-from ..routing import Destination, destination_for
+from ..routing import RELATIONAL_TABLES, Destination, destination_for
+from ..schema import LOAD_ORDER
 from ..sinks.csv_sink import CSVSink
 from ..sinks.jsonl_sink import JSONLSink
 from ..sinks.mongodb_sink import MongoDBSink
@@ -264,8 +265,10 @@ class SinkDispatcher:
         sinks: list[tuple[str, object]],
         profile_name: str = "demo",
         routes: dict[Destination, object] | None = None,
+        second_dataset: bool = False,
     ) -> None:
         self._sinks = sinks
+        self._second_dataset = second_dataset
         self._profile = profile_name
         self._routes = routes
 
@@ -328,6 +331,30 @@ class SinkDispatcher:
 
         return cls(sinks, cfg.name)
 
+    @classmethod
+    def for_second_dataset(cls, cfg: ProfileConfig, full_config: dict) -> "SinkDispatcher":
+        """Native-mode dispatcher for SQL Server's own dataset.
+
+        It writes the relational tables to SQL Server and drops everything else,
+        which belongs to the primary (Postgres-side) dataset.
+        """
+        output = full_config.get("output", {})
+        url = output.get("sqlserver_url") or os.environ.get("RCD_SQLSERVER_URL")
+        sink = SQLServerSink(url)
+        return cls(
+            [("sqlserver", sink)],
+            cfg.name,
+            routes={Destination.SQLSERVER: sink},
+            second_dataset=True,
+        )
+
+    def finalize(self, strict: bool = True) -> None:
+        """Let sinks finish up after all writes (adds foreign keys)."""
+        for _name, sink in self._sinks:
+            finalize = getattr(sink, "finalize", None)
+            if finalize is not None and getattr(sink, "wrote_anything", True):
+                finalize(strict=strict)
+
     @staticmethod
     def _partition_col(table_name: str, df: pd.DataFrame) -> str | None:
         is_high_vol = table_name in HIGH_VOLUME_TABLES
@@ -336,7 +363,12 @@ class SinkDispatcher:
     def _write_routed(self, table_name: str, df: pd.DataFrame, append: bool) -> None:
         """Write one table to its single routed destination."""
         assert self._routes is not None
-        dest = destination_for(table_name)
+        if self._second_dataset:
+            if table_name not in RELATIONAL_TABLES:
+                return
+            dest = Destination.SQLSERVER
+        else:
+            dest = destination_for(table_name)
         if dest is None:
             log.warning(
                 "sink_unrouted_table",
@@ -374,7 +406,9 @@ class SinkDispatcher:
 
     def append_all(self, tables: dict[str, pd.DataFrame]) -> None:
         """Write tables in append mode — to their route, or across all sinks."""
-        for table_name, df in tables.items():
+        # Parents before children: the relational stores enforce foreign keys.
+        order = {name: i for i, name in enumerate(LOAD_ORDER)}
+        for table_name, df in sorted(tables.items(), key=lambda kv: order.get(kv[0], len(order))):
             if df is None or df.empty:
                 continue
 

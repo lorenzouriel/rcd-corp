@@ -3,12 +3,12 @@
 Under the default ``--sink native`` mode each table is written **once**, to the
 store that suits its nature, instead of being fanned out to every active sink:
 
-* **Postgres** — the commerce platform's OLTP system of record. FK-dense,
-  needs referential integrity, point-in-time updates. These are exactly the
-  16 tables the REST/GraphQL API serves (see ``rcd_data/api/models.py``), so
-  the API keeps working untouched.
-* **SQL Server** — the legacy Microsoft-shop ERP: finance ledger, plant floor
-  (MES), and HCM. Zero overlap with Postgres.
+* **Postgres and SQL Server** — the relational stores. Both hold all 25
+  relational tables with primary and foreign keys, and each gets its **own
+  dataset**: the same schema, generated from a different seed. Postgres is the
+  primary one: the REST/GraphQL API reads it, and MongoDB, the files and the
+  telemetry reference its keys. Routes below name Postgres;
+  :func:`destinations_for` adds SQL Server.
 * **MongoDB** — content, conversations and engagement. Free-text, nested,
   conversational or social payloads.
 * **Files** — things that genuinely arrive as a file (CSV vendor feeds, XLSX
@@ -51,9 +51,9 @@ LOADTEST_ONLY = frozenset({"machine_telemetry", "app_logs", "api_requests"})
 
 
 TABLE_ROUTES: dict[str, Destination] = {
-    # ---------------------------------------------------------------- Postgres
-    # "RCD Commerce Platform" — OLTP system of record, API-backed.
-    # This set must stay identical to the __tablename__s in api/models.py.
+    # --------------------------------------------- Relational (Postgres + SQL Server)
+    # Both databases hold every table in this block; see destinations_for().
+    # This set must stay identical to the tables in rcd_data/schema.py.
     "customers": Destination.POSTGRES,
     "products": Destination.POSTGRES,
     "employees": Destination.POSTGRES,
@@ -70,17 +70,15 @@ TABLE_ROUTES: dict[str, Destination] = {
     "shipments": Destination.POSTGRES,
     "purchase_orders": Destination.POSTGRES,
     "returns": Destination.POSTGRES,
-    # -------------------------------------------------------------- SQL Server
-    # "RCD ERP" — the finance ledger, plant floor and HCM nobody has migrated.
-    "transactions": Destination.SQLSERVER,
-    "expenses": Destination.SQLSERVER,
-    "rcd_card_transactions": Destination.SQLSERVER,
-    "stock_movements": Destination.SQLSERVER,
-    "production_runs": Destination.SQLSERVER,
-    "quality_checks": Destination.SQLSERVER,
-    "maintenance_events": Destination.SQLSERVER,
-    "attendance": Destination.SQLSERVER,
-    "performance_reviews": Destination.SQLSERVER,
+    "transactions": Destination.POSTGRES,
+    "expenses": Destination.POSTGRES,
+    "rcd_card_transactions": Destination.POSTGRES,
+    "stock_movements": Destination.POSTGRES,
+    "production_runs": Destination.POSTGRES,
+    "quality_checks": Destination.POSTGRES,
+    "maintenance_events": Destination.POSTGRES,
+    "attendance": Destination.POSTGRES,
+    "performance_reviews": Destination.POSTGRES,
     # ----------------------------------------------------------------- MongoDB
     # Content, conversations & engagement — free-text / nested / social.
     "social_accounts": Destination.MONGODB,
@@ -129,9 +127,23 @@ KNOWN_TABLES = frozenset(TABLE_ROUTES)
 STANDARD_TABLES = KNOWN_TABLES - LOADTEST_ONLY
 
 
+#: Tables held by both relational stores.
+RELATIONAL_TABLES = frozenset(
+    t for t, d in TABLE_ROUTES.items() if d is Destination.POSTGRES
+)
+
+
 def destination_for(table: str) -> Destination | None:
-    """Return the routed destination for ``table``, or ``None`` if unrouted."""
+    """Return the primary destination for ``table``, or ``None`` if unrouted."""
     return TABLE_ROUTES.get(table)
+
+
+def destinations_for(table: str) -> tuple[Destination, ...]:
+    """Return every destination that holds ``table``."""
+    if table in RELATIONAL_TABLES:
+        return (Destination.POSTGRES, Destination.SQLSERVER)
+    dest = TABLE_ROUTES.get(table)
+    return () if dest is None else (dest,)
 
 
 def tables_for(dest: Destination | str, include_loadtest: bool = True) -> frozenset[str]:
@@ -141,7 +153,7 @@ def tables_for(dest: Destination | str, include_loadtest: bool = True) -> frozen
     excluded, which is what the ``demo`` / ``standard`` profiles produce.
     """
     dest = Destination(dest)
-    tables = {t for t, d in TABLE_ROUTES.items() if d is dest}
+    tables = {t for t in TABLE_ROUTES if dest in destinations_for(t)}
     if not include_loadtest:
         tables -= LOADTEST_ONLY
     return frozenset(tables)

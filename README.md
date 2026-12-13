@@ -6,7 +6,7 @@
 
 Python CLI that generates realistic, interconnected operational data for **RCD (Real Company Data) Corp**, a fictional mid-to-large enterprise, across **10 business domains** and **50+ tables**.
 
-Each table is written **once, to the store that suits its nature** — relational tables to **Postgres** and **SQL Server**, document-shaped data to **MongoDB**, vendor-style feeds to **CSV/XLSX/Parquet** files, and logs, traces and metrics to an **OpenTelemetry** pipeline (Loki/Tempo/Prometheus). The result is a believable heterogeneous source landscape from one command, rather than eight copies of the same rows. See [Sink routing](#sink-routing).
+Each table goes **to the store that suits its nature** — the 25 relational tables to both **Postgres** and **SQL Server** (same schema, independent datasets), document-shaped data to **MongoDB**, vendor-style feeds to **CSV/XLSX/Parquet** files, and logs, traces and metrics to an **OpenTelemetry** pipeline (Loki/Tempo/Prometheus). The result is a believable heterogeneous source landscape from one command, rather than eight copies of the same rows. See [Sink routing](#sink-routing).
 
 Live streaming appends into every destination, and a **REST + GraphQL query API** (`rcd-data serve`) sits on top of the Postgres tables.
 ```
@@ -118,10 +118,10 @@ in `docker-compose.yml` and `.env.example`.
 
 ## Sink routing
 
-`--sink native` (the default) writes each table **once**, to the destination
-that suits its nature. One run therefore produces a believable heterogeneous
-source landscape — the kind of thing a real company accumulates — instead of
-the same rows duplicated into every sink.
+`--sink native` (the default) writes each table to the destination that suits
+its nature. One run therefore produces a believable heterogeneous source
+landscape — the kind of thing a real company accumulates — instead of the same
+rows duplicated into every sink.
 
 The map lives in [`rcd_data/routing.py`](rcd_data/routing.py) and is the single
 source of truth; `rcd-data info` prints it, and a unit test fails if a table is
@@ -129,8 +129,7 @@ ever added without a route.
 
 | Destination | Tables | Why these |
 |---|---|---|
-| **Postgres** (16) | `campaigns`, `customers`, `employees`, `invoices`, `leads`, `order_items`, `orders`, `payments`, `products`, `purchase_orders`, `returns`, `shipments`, `stores`, `suppliers`, `tickets`, `warehouses` | "RCD Commerce Platform" — the OLTP system of record: FK-dense, needs integrity, point-in-time updates |
-| **SQL Server** (9) | `attendance`, `expenses`, `maintenance_events`, `performance_reviews`, `production_runs`, `quality_checks`, `rcd_card_transactions`, `stock_movements`, `transactions` | "RCD ERP" — the legacy Microsoft-shop finance ledger, plant floor (MES) and HCM |
+| **Postgres** and **SQL Server** (25 each) | `attendance`, `campaigns`, `customers`, `employees`, `expenses`, `invoices`, `leads`, `maintenance_events`, `order_items`, `orders`, `payments`, `performance_reviews`, `production_runs`, `products`, `purchase_orders`, `quality_checks`, `rcd_card_transactions`, `returns`, `shipments`, `stock_movements`, `stores`, `suppliers`, `tickets`, `transactions`, `warehouses` | Relational: FK-dense records that need integrity. Both databases hold all of them, with primary and foreign keys |
 | **MongoDB** (13) | `call_center_calls`, `community_forum_posts`, `engagement_surveys`, `influencer_partnerships`, `influencer_posts`, `reviews`, `social_accounts`, `social_comments`, `social_dms`, `social_mentions`, `social_metrics`, `social_posts`, `ticket_messages` | Document-shaped: free-text, nested, conversational and social payloads |
 | **CSV** (3) | `fx_rates`, `recruitment_pipeline`, `training_records` | Flat-file feeds that really do arrive as files: a rate provider, an LMS, an ATS |
 | **XLSX** (2) | `budgets`, `social_ad_spend` | Spreadsheets a human maintains: Finance's planning workbook, the agency's spend sheet |
@@ -148,18 +147,21 @@ document per source: [Postgres](docs/sources/postgres.md) ·
 [Parquet](docs/sources/parquet.md) · [CSV](docs/sources/csv.md) ·
 [XLSX](docs/sources/xlsx.md) · [OTel](docs/sources/otel.md).
 
-Postgres gets **exactly** the 16 tables the [Query API](#query-api) serves, and
-SQL Server deliberately shares none of them: this is a split by system of
-record, not a mirror, so joining across the two is part of the exercise. A test
-asserts the Postgres route set still equals the API's tables, so routing can't
-silently break `rcd-data serve`.
+The two databases share a schema, not data. Each gets its **own dataset**:
+Postgres is generated from `--seed`, SQL Server from `--seed + 1000000`, so
+their customers, orders and IDs differ and can't be joined to each other.
+Postgres is the primary one: the [Query API](#query-api) reads it, and MongoDB,
+the files and the telemetry reference its keys.
+
+The schema (column types, primary keys, 37 foreign keys) is defined once in
+[`rcd_data/schema.py`](rcd_data/schema.py).
 
 ### Routing vs. exporting
 
 The two modes answer different questions, and both are supported:
 
 ```bash
-# "Give me a realistic source landscape"  → each table once, in its own store
+# "Give me a realistic source landscape"  → each table in the stores it belongs to
 rcd-data generate --profile demo --sink native
 
 # "Give me the whole dataset as Parquet"  → all 52 tables in one format
@@ -174,20 +176,22 @@ split. JSONL is export-only and is not a routing destination.
 
 ### Cross-store referential integrity
 
-Because parents and children now live in different stores (`orders` in
-Postgres, `ticket_messages` in MongoDB), the FK checks became genuinely
-cross-store — which is the main reason to trust the split:
+Parents and children can live in different stores (`tickets` in Postgres,
+`ticket_messages` in MongoDB), so these checks are cross-store. SQL Server's
+dataset is self-contained and checked separately:
 
 ```bash
 # Reads each table from its routed home and asserts zero orphan FKs
 RCD_OUTPUT_FORMAT=native pytest rcd_data/tests/test_referential_integrity.py -v
+RCD_OUTPUT_FORMAT=sqlserver pytest rcd_data/tests/test_referential_integrity.py -v
 
 # Asserts each store holds exactly its routed tables — and nothing else
 RCD_SINK=native pytest rcd_data/tests/test_output_completeness.py -v
 ```
 
-The "nothing else" half matters: it's what proves routing actually removed the
-duplication rather than just adding a new destination.
+The "nothing else" half matters: it proves no store picked up tables that
+aren't routed to it. The same suite checks that both databases have every
+primary and foreign key, and that their datasets don't overlap.
 
 ## CLI Reference
 ```
@@ -204,7 +208,7 @@ rcd-data serve    [OPTIONS]
 | `--profile` | `demo` | Volume profile: `demo` · `standard` · `loadtest` |
 | `--seed` | `42` | Random seed — same seed = identical output |
 | `--sink` | `native` | `native` routes each table to its own store ([see below](#sink-routing)). Or export everything to one target: `csv` · `parquet` · `jsonl` · `xlsx` · `postgres` · `sqlserver` · `mongodb` · `otel` · `all` |
-| `--only` | (all) | Comma-separated domain list to generate selectively |
+| `--only` | (all) | Comma-separated domain list to generate selectively. In native mode the master data is read back from the databases; foreign keys broken by regenerating only part of the data are left off with a warning |
 | `--config` | built-in | Path to a custom `config.yaml` |
 
 ### `stream` options

@@ -1,13 +1,13 @@
-# SQL Server — "RCD ERP"
+# SQL Server
 
-The legacy Microsoft shop: the finance ledger, the plant floor (MES) and HCM.
-The system nobody has migrated yet.
+It holds the same **25 relational tables** as Postgres, with the same primary
+and foreign keys, but **its own dataset**: generated from `--seed + 1000000`,
+so customers, orders and IDs differ from the Postgres ones.
 
-**Zero overlap with PostgreSQL** — that is the point of the split, and
-`test_postgres_and_sqlserver_do_not_overlap` enforces it. These nine tables
-reference the Postgres master data by key (`employee_id`, `product_sku`,
-`warehouse_id`) but live in a different engine, which is what makes the
-referential-integrity suite a genuine cross-store test.
+This page documents 9 of the tables (finance ledger, plant floor, HCM). The
+other 16 commerce tables are documented in [postgres.md](postgres.md) and are
+here too. Where this page says a key points at Postgres, in this database it
+points at this database's own copy of that table.
 
 ## Connection
 
@@ -21,16 +21,14 @@ runs `sqlserver-init` first to create the `rcd_corp` database, because
 
 ## How it is written
 
-[`SQLServerSink`](../../rcd_data/sinks/sqlserver_sink.py) uses
-`DataFrame.to_sql(method=None, chunksize=1_000)` with
+[`SQLServerSink`](../../rcd_data/sinks/sqlserver_sink.py), built on
+[`RelationalSink`](../../rcd_data/sinks/relational.py), creates each table from
+[rcd_data/schema.py](../../rcd_data/schema.py) and inserts with
 `fast_executemany=True`.
 
-* `generate` → `if_exists="replace"`: table dropped and recreated.
-* `stream` → `if_exists="append"`.
-
-The small chunk size and `method=None` (row-wise executemany rather than
-multi-row VALUES) are deliberate: SQL Server caps a statement at 2,100
-parameters, which a 10,000-row multi-row insert blows through immediately.
+* `generate` → table dropped and recreated with its primary key; foreign keys
+  are added once everything is loaded.
+* `stream` → inserts, parents before children.
 
 Expect `attendance` to dominate load time — it is by far the largest table in
 the whole stack.
@@ -292,7 +290,7 @@ independently, so a 4.8 score can carry `below_expectations`.
 ```bash
 docker exec rcd_sqlserver /opt/mssql-tools18/bin/sqlcmd \
   -S localhost -U sa -P "$MSSQL_SA_PASSWORD" -C -d rcd_corp \
-  -Q "SELECT name FROM sys.tables ORDER BY name"     # expect exactly 9
+  -Q "SELECT name FROM sys.tables ORDER BY name"     # expect exactly 25
 ```
 
 ```sql

@@ -1,24 +1,19 @@
 """SQLAlchemy models for the RCD Corp query API.
 
-Hand-maintained against `foundation/data-dictionary/*.md`, not reflected —
-`rcd_data`'s Postgres sink writes via plain `df.to_sql(...)` with no
-declared schema (see `rcd_data/sinks/postgres_sink.py`), so there's nothing
-to introspect at import time and no PK/FK constraints exist in the DB.
-Every `id`/`*_id`/`*_sku` primary/foreign key column is a Python string
-(`str(uuid4())`, or a SKU string for products), landing as Postgres TEXT —
-hence `String` everywhere below, never `postgresql.UUID`.
+Hand-maintained against `foundation/data-dictionary/*.md`, not reflected. The
+tables themselves, with their primary and foreign keys, are created from
+`rcd_data/schema.py`; `tests/test_schema.py` keeps the columns here in step.
+Every `id`/`*_id`/`*_sku` key column is a Python string (`str(uuid4())`, or a
+SKU string for products), hence `String` below, never `postgresql.UUID`.
 
-`ForeignKey(...)` here is metadata-only: it documents a real logical FK
-(per the data-dictionary docs) and lets SQLAlchemy build `relationship()`
-joins, but it does not require — and the DB does not have — an actual FK
-constraint. Only the FK columns actually used by a GraphQL nested field
-(see `rcd_data/api/graphql/types.py`) get a `relationship()`; the rest stay
-plain FK-documented columns to keep the mapped surface honest without
-speculative joins.
+`ForeignKey(...)` here lets SQLAlchemy build `relationship()` joins. Only the FK
+columns used by a GraphQL nested field (see `rcd_data/api/graphql/types.py`)
+get a `relationship()`; the rest stay plain FK columns to keep the mapped
+surface honest without speculative joins.
 
-`generate --sink postgres` does `DROP`+recreate every table on each run —
-there are no migrations to keep in sync here, but it does mean the API can
-transiently 500 if hit mid-`generate`.
+`generate` drops and recreates every table on each run, so there are no
+migrations to keep in sync, but the API can transiently 500 if hit
+mid-`generate`.
 """
 from __future__ import annotations
 

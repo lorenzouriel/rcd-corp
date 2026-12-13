@@ -26,17 +26,20 @@ from __future__ import annotations
 import os
 
 import pytest
+from sqlalchemy import inspect, text
 
 from ..routing import (
     LOADTEST_ONLY,
     STANDARD_TABLES,
     Destination,
-    destination_for,
+    destinations_for,
     tables_for,
 )
+from ..schema import FOREIGN_KEYS, TABLES
 from ._sink_helpers import (
     UNREADABLE_DESTINATIONS,
     existing_tables_in,
+    get_db_engine,
     output_dir,
     row_count_from,
 )
@@ -50,16 +53,13 @@ EXPECTED_TABLES = sorted(STANDARD_TABLES)
 #: OTel-routed tables leave over OTLP and are owned by the collector, so this
 #: process can't read them back. Covered by the collector's own export
 #: counters instead (see the verification steps in the README).
-_UNREADABLE_TABLES = {
-    t for t in STANDARD_TABLES if destination_for(t) in UNREADABLE_DESTINATIONS
-}
-
 #: (table, destination) pairs that `--sink native` must have written AND that
 #: the test can verify by reading the store back.
 NATIVE_CHECKS = sorted(
-    (table, destination_for(table).value)
+    (table, dest.value)
     for table in STANDARD_TABLES
-    if table not in _UNREADABLE_TABLES
+    for dest in destinations_for(table)
+    if dest not in UNREADABLE_DESTINATIONS
 )
 
 #: Destinations that hold at least one readable standard table.
@@ -110,6 +110,32 @@ class TestNativeRouting:
             "dispatcher, or this store still has data from an earlier "
             "fan-out run — drop it and regenerate."
         )
+
+
+class TestRelationalConstraints:
+    """Both databases enforce the keys declared in rcd_data.schema."""
+
+    @pytest.mark.parametrize("dest", ["postgres", "sqlserver"])
+    def test_primary_and_foreign_keys_exist(self, dest: str):
+        _require_native()
+        inspector = inspect(get_db_engine(dest))
+        no_pk = [t for t in TABLES if not inspector.get_pk_constraint(t)["constrained_columns"]]
+        assert not no_pk, f"{dest}: tables without a primary key: {no_pk}"
+        found = {
+            (table, fk["constrained_columns"][0]): (fk["referred_table"], fk["referred_columns"][0])
+            for table in TABLES
+            for fk in inspector.get_foreign_keys(table)
+        }
+        assert found == FOREIGN_KEYS
+
+    def test_the_two_datasets_are_independent(self):
+        _require_native()
+        query = text("SELECT id FROM customers")
+        ids = []
+        for dest in ("postgres", "sqlserver"):
+            with get_db_engine(dest).connect() as conn:
+                ids.append(set(conn.execute(query).scalars()))
+        assert ids[0] and ids[1] and not (ids[0] & ids[1])
 
 
 class TestExportSink:

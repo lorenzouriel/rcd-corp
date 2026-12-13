@@ -1,14 +1,12 @@
 # PostgreSQL — "RCD Commerce Platform"
 
-The OLTP system of record. These 16 tables are the FK-dense core of the
-business: the customer and product catalogue, the order funnel, and the
-commercial objects that hang off them.
+The primary relational store. It holds all **25 relational tables** with
+primary and foreign keys, and is the dataset that the REST and GraphQL API,
+MongoDB, the files and the telemetry refer to.
 
-**This set is exactly the 16 `__tablename__`s declared in
-[rcd_data/api/models.py](../../rcd_data/api/models.py).** That is deliberate,
-and guarded by `test_postgres_route_matches_the_api_contract` — the REST and
-GraphQL API reads straight from this database, so routing a 17th table here
-(or moving one away) breaks the API contract and fails the test.
+This page documents 16 of them, the commerce tables the API serves. The other 9
+(finance ledger, plant floor, HCM) are documented in
+[sqlserver.md](sqlserver.md) and are here too.
 
 ## Connection
 
@@ -22,17 +20,15 @@ network the host is `postgres:5432`.
 
 ## How it is written
 
-[`PostgresSink`](../../rcd_data/sinks/postgres_sink.py) uses
-`DataFrame.to_sql(method="multi", chunksize=10_000)`.
+[`PostgresSink`](../../rcd_data/sinks/postgres_sink.py), built on
+[`RelationalSink`](../../rcd_data/sinks/relational.py), creates each table from
+[rcd_data/schema.py](../../rcd_data/schema.py).
 
-* `generate` → `if_exists="replace"`: each table is **dropped and recreated**,
-  so a re-run resets this database completely.
-* `stream` → `if_exists="append"`: plain inserts.
+* `generate` → each table is **dropped and recreated** with its primary key;
+  foreign keys are added once everything is loaded.
+* `stream` → plain inserts, parents before children.
 
-No indexes, primary keys or foreign keys are created — `to_sql` doesn't emit
-them. Column types are whatever SQLAlchemy infers from the pandas dtype
-(`text`, `bigint`, `double precision`, `boolean`, `timestamp without time
-zone`, `date`). Add your own DDL afterwards if you need constraints.
+No secondary indexes are created.
 
 ## Timing summary
 
@@ -430,7 +426,7 @@ order. Treat the FK as a join key, not a causal chain.
 ## Querying it
 
 ```bash
-psql "$RCD_POSTGRES_URL" -c "\dt"      # expect exactly 16 tables
+psql "$RCD_POSTGRES_URL" -c "\dt"      # expect exactly 25 tables
 ```
 
 ```sql

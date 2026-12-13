@@ -374,7 +374,13 @@ jobs:
           RCD_OUTPUT_FORMAT: native
         run: python -m pytest rcd_data/tests/test_referential_integrity.py -v
 
-      # The API reads the 16 Postgres-routed tables; routing must not break it.
+      # SQL Server holds its own dataset, so it needs its own integrity pass.
+      - name: Validate SQL Server's dataset
+        env:
+          RCD_OUTPUT_FORMAT: sqlserver
+        run: python -m pytest rcd_data/tests/test_referential_integrity.py -v
+
+      # The API reads 16 of the Postgres tables; routing must not break it.
       - name: Test the Query API (REST + GraphQL)
         env:
           RCD_API_KEY: ci-test-key

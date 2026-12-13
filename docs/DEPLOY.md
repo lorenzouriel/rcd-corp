@@ -3,10 +3,11 @@
 Turns the local CLI into a standing service on a home-lab box (e.g. an
 Ubuntu server managed via Cockpit): a `demo`-profile dataset is generated
 once with `--sink native`, which writes each table to the store that suits
-it (Postgres, SQL Server, MongoDB, CSV/XLSX/Parquet files, and an
+it (Postgres and SQL Server, each with
+its own relational dataset, plus MongoDB, CSV/XLSX/Parquet files, and an
 OpenTelemetry pipeline backed by Loki/Tempo/Prometheus). `rcd-data stream
 --sink native` then keeps appending fresh rows to all of them continuously,
-while the `api` service serves REST + GraphQL over the Postgres-routed
+while the `api` service serves REST + GraphQL over the Postgres
 tables the whole time. See [Sink routing](../README.md#sink-routing) for
 which table lands where, and [`sources/`](sources/) for what each table
 produces, on what schedule, with its full schema.
