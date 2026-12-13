@@ -318,7 +318,7 @@ docker compose --profile run up -d api   # or just `rcd-data serve` locally
 | `standard` | 50,000 | 1,000,000 | 4,200 | 360 days | ~15M |
 | `loadtest` | 500,000 | 20,000,000 | 4,200 | 1,461 days | ~200M+ |
 
-> **Note:** `machine_telemetry` and `api_requests` / `app_logs` are written as date-partitioned Parquet only on the `loadtest` profile regardless of `--sink`, to prevent OOM.
+> **Note:** `machine_telemetry`, `api_requests` and `app_logs` are produced only by the `loadtest` profile. Under `--sink native` they go to the OTel pipeline. In export mode, to prevent OOM, they are written only by the Parquet (date-partitioned) and OTel sinks: `--sink parquet`, `otel` or `all`. The other sinks skip them.
 
 ## Output Structure
 ```
@@ -353,7 +353,7 @@ If `--sink` is `native` (or includes `postgres`/`sqlserver`), `stream` appends d
 
 **OTel:** the one sink with no replace semantics at all — telemetry is inherently append-only, so `append=False` doesn't mean "delete first" (there is nothing to delete; the collector and its backends own retention). Records carry their original event timestamps, so `generate` genuinely backfills history rather than stamping everything at ingestion. Two consequences worth knowing:
 
-- Backends built for a recent window will reject or hide data too far behind a stream's head. The configs in `docker/` are tuned to accept the backfill (Loki's `max_chunk_age` with a short `chunk_idle_period`, Prometheus's `out_of_order_time_window`); point the sink at your own collector and you may need the same.
+- Backends built for a recent window will reject or hide data too far behind a stream's head. The configs in `docker/` are tuned to accept the backfill (Loki's `max_chunk_age` with a short `chunk_idle_period`, Tempo's `block_retention`, Prometheus's `out_of_order_time_window` and retention, all 10 years); point the sink at your own collector and you may need the same.
 - `RCD_OTEL_MAX_ROWS` (default 250,000) caps rows per table, keeping the most recent window and warning when it trims. The `loadtest` profile emits millions of log rows, and pushing all of them over OTLP is far slower than writing Parquet. Set `0` to disable.
 
 If no collector is listening, the sink logs a warning and reports `rows=0` rather than aborting a run that has already written the other 49 tables.

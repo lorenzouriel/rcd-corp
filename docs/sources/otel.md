@@ -204,7 +204,7 @@ IDs are not shared.
 
 ```logql
 {rcd_table="errors"}                                  # one stream per table
-{rcd_table="errors"} | json | severity = "critical"
+{rcd_table="errors"} | severity_text = "FATAL"         # severity "critical"
 sum by (service) (count_over_time({rcd_table="app_logs"}[1h]))
 {rcd_table="security_events"} |= "privilege_escalation_attempt"
 ```
@@ -213,7 +213,11 @@ Loki is configured for extreme backfill — `max_chunk_age: 8760h`,
 `reject_old_samples: false`, `max_query_length: 0` — because `generate` writes
 rows up to four years old. `chunk_idle_period: 1m` forces fast flushes so the
 *store* holds them, not just the ingester; without it only the most recent
-~30 days are queryable even though nothing was dropped.
+~30 days are queryable even though nothing was dropped. Long ranges also need
+`split_queries_by_interval: 24h` and 5-minute query and HTTP timeouts.
+
+The source `severity` column is not an attribute. Filter on `severity_text`,
+which holds the mapped level (`WARN`, `ERROR`, `ERROR2`, `FATAL`, ...).
 
 ---
 
@@ -300,6 +304,10 @@ from their defaults or the queries above silently return nothing:
 | `query_frontend.search.max_duration` | `168h` | `0` (no cap) | A search window spanning the generated history is longer than a week, and the default rejects it with HTTP 400. |
 | `storage.trace.blocklist_poll` | `5m` | `1m` | A flushed block is invisible to the querier until the next poll. |
 
+Keeping them also depends on `compactor.compaction.block_retention`, set to
+`87600h` (10 years). Retention counts from the span's own time, so a shorter
+value deletes backfilled blocks soon after they are written.
+
 Two consequences worth internalising, because both look like data loss:
 
 **Lookup by trace ID always works, search lags.** `GET /api/traces/<id>`
@@ -340,7 +348,11 @@ Each row becomes **four separate gauge data points**, one per sensor column:
 | `power_kw` | `machine.power` | `kW` | `uniform(10, 150)` |
 | `production_rate` | `machine.production_rate` | `{unit}/min` | `normal(100, 10)` |
 
-Three columns become **labels** on every data point, rather than attributes:
+Prometheus adds the unit to each name: `machine_temperature_celsius`,
+`machine_vibration_hertz`, `machine_power_kW` and
+`machine_production_rate_per_min`.
+
+Three columns, plus `alert_triggered`, become **labels** on every data point, rather than attributes:
 
 | Label | Values |
 |---|---|
@@ -348,21 +360,23 @@ Three columns become **labels** on every data point, rather than attributes:
 | `factory` | São Paulo, Manaus, Monterrey |
 | `status` | `alert` when `temperature_c > 100` or 2% random, else `normal` |
 
-Remaining columns (`id`, `timestamp`, `date`, `alert_triggered`) are not
+Remaining columns (`id`, `timestamp`, `date`) are not
 exported — `timestamp` becomes the data point's time, and the rest are
 dropped. All four gauges share one timestamp per source row.
 
 Prometheus is started with `--web.enable-remote-write-receiver` and
-`out_of_order_time_window: 1y`, because these points arrive years out of
-order relative to wall clock.
+`out_of_order_time_window: 10y`, because these points arrive years out of
+order relative to wall clock. Points older than the window are rejected by
+Prometheus and dropped by the collector, while the generator still logs them as
+written: check `otelcol_exporter_send_failed_metric_points`.
 
 ### Querying metrics (PromQL)
 
 ```promql
-machine_temperature{factory="Manaus"}
-avg by (factory) (machine_temperature)
-max_over_time(machine_temperature[1h]) > 100
-count by (machine_id) (machine_temperature{status="alert"})
+machine_temperature_celsius{factory="Manaus"}
+avg by (factory) (machine_temperature_celsius)
+max_over_time(machine_temperature_celsius[1h]) > 100
+count by (machine_id) (machine_temperature_celsius{status="alert"})
 ```
 
 Note `temperature_c` is clipped at 120 and the `alert` threshold is 100, so

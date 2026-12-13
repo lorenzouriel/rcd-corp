@@ -110,7 +110,7 @@ services:
       - "--storage.tsdb.path=/prometheus"
       # The collector pushes metrics in; Prometheus does not scrape the generator.
       - "--web.enable-remote-write-receiver"
-      - "--storage.tsdb.retention.time=1y"
+      - "--storage.tsdb.retention.time=10y"
     volumes:
       - ./docker/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - rcd_promdata:/prometheus
@@ -163,7 +163,7 @@ services:
             echo "Database $$POSTGRES_DB is online and queryable."
             exit 0
           fi
-          echo "Waiting for database $$POSTGRES_DB to finish recovery... ($i/30)"
+          echo "Waiting for database $$POSTGRES_DB to finish recovery... ($$i/30)"
           sleep 2
         done
         echo "Database $$POSTGRES_DB did not become queryable in time" >&2

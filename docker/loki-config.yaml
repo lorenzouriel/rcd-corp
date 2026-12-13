@@ -12,6 +12,9 @@ server:
   http_listen_port: 3100
   grpc_listen_port: 9096
   log_level: info
+  # The default 30s cuts off queries that span the backfilled year.
+  http_server_read_timeout: 5m
+  http_server_write_timeout: 5m
   # The collector batches up to 2000 log records per request.
   grpc_server_max_recv_msg_size: 33554432
   grpc_server_max_send_msg_size: 33554432
@@ -81,6 +84,9 @@ limits_config:
   # 0 = no limit.
   max_query_length: 0
   max_query_lookback: 0
+  # The default 1h split turns a one-year query into ~8,760 subqueries.
+  split_queries_by_interval: 24h
+  query_timeout: 5m
   max_entries_limit_per_query: 100000
 
   ingestion_rate_mb: 64

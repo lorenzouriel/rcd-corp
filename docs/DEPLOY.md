@@ -154,9 +154,10 @@ docker compose logs -f streamer
   follow-up if this becomes a problem. **The observability stack is the one
   exception**: Loki, Tempo and Prometheus each enforce their own retention
   (`block_retention` in `docker/tempo.yaml`,
-  `--storage.tsdb.retention.time` for Prometheus), so those volumes are
-  bounded by config rather than growing forever — but it also means they
-  hold only a window, not the full generated history.
+  `--storage.tsdb.retention.time` for Prometheus; Loki has none configured).
+  Tempo and Prometheus are set to 10 years so that the generated history,
+  which has fixed past dates, is kept. Lower those values to bound disk use,
+  but data older than the limit is then deleted or rejected.
 - **Rotating secrets**: edit `.env`, then `docker compose up -d` to recreate
   the affected containers.
 - **Cockpit**: if you're managing this box via Cockpit (`:9090`), keep that

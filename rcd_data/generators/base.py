@@ -368,7 +368,7 @@ class SinkDispatcher:
             part_col = self._partition_col(table_name, df)
 
             for sink_type, sink in self._sinks:
-                if is_high_vol and self._profile == "loadtest" and sink_type != "parquet":
+                if is_high_vol and self._profile == "loadtest" and sink_type not in ("parquet", "otel"):
                     continue
                 sink.write(table_name, df, part_col)  # type: ignore[union-attr]
 

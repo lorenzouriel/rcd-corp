@@ -34,7 +34,9 @@ ingester:
 
 compactor:
   compaction:
-    block_retention: 8760h
+    # 10y: retention counts from the span's own time, and the generated history
+    # has fixed past dates, so a 1y limit deletes it as the calendar moves on.
+    block_retention: 87600h
 
 query_frontend:
   search:

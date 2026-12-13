@@ -6,8 +6,9 @@
 #
 # `rcd-data generate` backfills historical telemetry, so samples arrive with
 # timestamps well outside Prometheus's default in-order-only ingestion window.
-# out_of_order_time_window accepts them; raise it further if you backfill the
-# `loadtest` profile's full four-year range.
+# out_of_order_time_window accepts them. It is 10y because the profiles have
+# fixed past start dates; anything older than the window is rejected as
+# "too old sample", and the generator does not see that rejection.
 
 global:
   scrape_interval: 30s
@@ -17,7 +18,7 @@ global:
 
 storage:
   tsdb:
-    out_of_order_time_window: 1y
+    out_of_order_time_window: 10y
 
 scrape_configs:
   # Self-monitoring, plus the collector's own internal metrics — useful for

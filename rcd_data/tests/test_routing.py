@@ -6,9 +6,10 @@ happens.
 """
 from __future__ import annotations
 
+import pandas as pd
 import pytest
 
-from ..generators.base import HIGH_VOLUME_TABLES, SINK_FLAGS
+from ..generators.base import HIGH_VOLUME_TABLES, SINK_FLAGS, SinkDispatcher
 from ..routing import (
     DATABASE_DESTINATIONS,
     FILE_DESTINATIONS,
@@ -126,6 +127,25 @@ class TestRoutingContracts:
         # export-only format, so nothing should claim it.
         assert not any(d.value == "jsonl" for d in Destination)
         assert "jsonl" in SINK_FLAGS
+
+
+class TestLoadtestExport:
+    def test_high_volume_tables_reach_only_parquet_and_otel(self):
+        """`--sink otel` used to skip the loadtest telemetry tables."""
+        written: list[str] = []
+
+        class Recorder:
+            def __init__(self, name: str):
+                self.name = name
+
+            def write(self, table, df, partition_col=None, append=False):
+                written.append(self.name)
+
+        sinks = [(n, Recorder(n)) for n in ("csv", "parquet", "postgres", "otel")]
+        dispatcher = SinkDispatcher(sinks, "loadtest")
+        dispatcher.write_all({"app_logs": pd.DataFrame({"id": ["a"]})})
+
+        assert written == ["parquet", "otel"]
 
 
 class TestRouteShape:
