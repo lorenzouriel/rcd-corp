@@ -83,13 +83,18 @@ def _read_file(table: str, fmt: str) -> pd.DataFrame | None:
     raise ValueError(f"Unsupported file format '{fmt}'")
 
 
+def _destination(dest: Destination | str) -> Destination | str:
+    """``jsonl`` is export-only, so it has no :class:`Destination`."""
+    return dest if dest == "jsonl" else Destination(dest)
+
+
 def load_table_from(table: str, dest: Destination | str) -> pd.DataFrame | None:
     """Read `table` from `dest`, or None if it isn't there.
 
     Returns None rather than raising so callers can decide whether a missing
     table is a skip (referential integrity) or a failure (completeness).
     """
-    dest = Destination(dest)
+    dest = _destination(dest)
 
     if dest in UNREADABLE_DESTINATIONS:
         return None
@@ -108,7 +113,7 @@ def load_table_from(table: str, dest: Destination | str) -> pd.DataFrame | None:
             return None
         return pd.DataFrame(list(collection.find({}, {"_id": 0})))
 
-    return _read_file(table, dest.value)
+    return _read_file(table, str(dest))
 
 
 def load_table(table: str) -> pd.DataFrame | None:
@@ -125,7 +130,7 @@ def row_count_from(table: str, dest: Destination | str) -> int | None:
     Counts server-side where possible so completeness checks don't pull whole
     tables into memory.
     """
-    dest = Destination(dest)
+    dest = _destination(dest)
 
     if dest in UNREADABLE_DESTINATIONS:
         return None
@@ -145,7 +150,7 @@ def row_count_from(table: str, dest: Destination | str) -> int | None:
             return None
         return int(db[table].count_documents({}))
 
-    df = _read_file(table, dest.value)
+    df = _read_file(table, str(dest))
     return None if df is None else len(df)
 
 
@@ -155,7 +160,7 @@ def existing_tables_in(dest: Destination | str) -> set[str]:
     Used by the completeness tests to prove routing *removed* duplication —
     a store holding tables that aren't routed to it means the split leaked.
     """
-    dest = Destination(dest)
+    dest = _destination(dest)
 
     if dest in UNREADABLE_DESTINATIONS:
         return set()
@@ -168,10 +173,10 @@ def existing_tables_in(dest: Destination | str) -> set[str]:
     if dest is Destination.MONGODB:
         return set(get_mongo_db().list_collection_names())
 
-    base = output_dir() / dest.value
+    base = output_dir() / str(dest)
     if not base.exists():
         return set()
     if dest is Destination.PARQUET:
         return {p.name for p in base.iterdir() if p.is_dir()}
-    suffix = f".{dest.value}"
+    suffix = f".{dest}"
     return {p.stem for p in base.iterdir() if p.is_file() and p.suffix == suffix}

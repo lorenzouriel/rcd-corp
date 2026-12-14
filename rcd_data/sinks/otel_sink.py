@@ -498,7 +498,12 @@ class OTelSink:
         # scope. (It replaced the older sdk._logs.LogData.)
         from opentelemetry._logs import LogRecord, SeverityNumber
         from opentelemetry.sdk._logs import ReadableLogRecord
-        from opentelemetry.trace import TraceFlags
+        from opentelemetry.trace import (
+            NonRecordingSpan,
+            SpanContext,
+            TraceFlags,
+            set_span_in_context,
+        )
 
         skip = {body_col, severity_col, timestamp_col, "trace_id", "span_id"}
         sampled = TraceFlags(TraceFlags.SAMPLED)
@@ -514,12 +519,18 @@ class OTelSink:
             body = _coerce(row.get(body_col))
 
             has_trace = not _is_missing(row.get("trace_id"))
+            # Trace ids travel in a context: opentelemetry 1.46 dropped the
+            # trace_id/span_id/trace_flags arguments of LogRecord.
+            span_context = SpanContext(
+                trace_id=_trace_id(row["trace_id"]) if has_trace else 0,
+                span_id=_span_id(row["span_id"]) if not _is_missing(row.get("span_id")) else 0,
+                is_remote=False,
+                trace_flags=sampled if has_trace else default,
+            )
             record = LogRecord(
                 timestamp=nanos,
                 observed_timestamp=nanos,
-                trace_id=_trace_id(row["trace_id"]) if has_trace else 0,
-                span_id=_span_id(row["span_id"]) if not _is_missing(row.get("span_id")) else 0,
-                trace_flags=sampled if has_trace else default,
+                context=set_span_in_context(NonRecordingSpan(span_context)),
                 severity_text=text,
                 severity_number=SeverityNumber[name],
                 body=body if body is not None else "",
