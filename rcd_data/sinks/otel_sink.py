@@ -307,7 +307,7 @@ class OTelSink:
 
     def _logs(self) -> Any:
         if self._log_exporter is None:
-            from opentelemetry.exporter.otlp.proto.grpc._log_exporter import OTLPLogExporter
+            from opentelemetry.exporter.otlp.proto.grpc.log_exporter import OTLPLogExporter
 
             self._log_exporter = OTLPLogExporter(
                 endpoint=self.endpoint, insecure=self.insecure, timeout=self.timeout
@@ -496,8 +496,8 @@ class OTelSink:
         # As of opentelemetry-sdk 1.4x the emittable type is ReadableLogRecord,
         # which wraps the API-level LogRecord together with the resource and
         # scope. (It replaced the older sdk._logs.LogData.)
-        from opentelemetry._logs import LogRecord, SeverityNumber
-        from opentelemetry.sdk._logs import ReadableLogRecord
+        from opentelemetry.logs import LogRecord, SeverityNumber
+        from opentelemetry.sdk.logs import ReadableLogRecord
         from opentelemetry.trace import (
             NonRecordingSpan,
             SpanContext,
