@@ -1,0 +1,93 @@
+# OpenTelemetry Collector config for RCD Corp.
+#
+# Receives the log/span/metric-shaped tables over OTLP from `rcd-data
+# generate --sink native` and fans each signal out to its backend:
+#
+#   logs    (errors, security_events, app_logs)     -> Loki
+#   traces  (api_requests, deployments)             -> Tempo
+#   metrics (machine_telemetry)                     -> Prometheus
+#
+# The generator backfills historical event times, so data points arrive with
+# timestamps far in the past. Loki and Prometheus both reject out-of-order or
+# too-old samples by default — see docker/loki-config.yaml and the
+# Prometheus command flags in docker-compose.yml, which relax those limits.
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+        # The generator ships large batches of log records in one message.
+        max_recv_msg_size_mib: 32
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  # Keep batches well inside Loki's and Prometheus's per-request limits.
+  batch:
+    send_batch_size: 1000
+    send_batch_max_size: 2000
+    timeout: 5s
+
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 80
+    spike_limit_percentage: 20
+
+exporters:
+  # Loki 3.x ingests OTLP logs natively at /otlp/v1/logs. The old
+  # `lokiexporter` is deprecated and removed, so use otlphttp.
+  otlphttp/loki:
+    endpoint: http://loki:3100/otlp
+    tls:
+      insecure: true
+
+  otlp/tempo:
+    endpoint: tempo:4317
+    tls:
+      insecure: true
+
+  prometheusremotewrite:
+    endpoint: http://prometheus:9090/api/v1/write
+    tls:
+      insecure: true
+    # Promote resource attributes (service.name etc.) to metric labels.
+    resource_to_telemetry_conversion:
+      enabled: true
+
+  debug:
+    verbosity: normal
+
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+
+service:
+  extensions: [health_check]
+  pipelines:
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [otlphttp/loki]
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [otlp/tempo]
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [prometheusremotewrite]
+  telemetry:
+    logs:
+      level: info
+    metrics:
+      # Defaults to localhost:8888, which is unreachable from other
+      # containers — bind all interfaces so the `otel-collector` scrape job in
+      # docker/prometheus.yml can confirm exports are landing (and not being
+      # silently dropped).
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 0.0.0.0
+                port: 8888

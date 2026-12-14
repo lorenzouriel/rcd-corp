@@ -3,7 +3,7 @@
 Shared by both the REST routers and the GraphQL router — one dependency,
 applied at router-mount time in `app.py`, so there is exactly one place
 that decides who's allowed in. Matches this repo's existing access-control
-posture for every other service (Postgres, SQL Server, MongoDB, Redis): a
+posture for every other service (Postgres, SQL Server, MongoDB): a
 single shared credential, with the network boundary (bind interface /
 Tailscale) doing the actual perimeter enforcement — no user/session model
 exists anywhere in this project, so this doesn't invent one just for the

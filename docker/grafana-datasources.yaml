@@ -1,0 +1,39 @@
+# Grafana datasource provisioning for RCD Corp's observability stack.
+# All three are populated by the OTel Collector, which in turn is fed by
+# `rcd-data generate --sink native`.
+
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    type: prometheus
+    uid: rcd-prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    jsonData:
+      timeInterval: 30s
+
+  - name: Loki
+    type: loki
+    uid: rcd-loki
+    access: proxy
+    url: http://loki:3100
+    jsonData:
+      # Jump from a log line's trace_id straight to the span in Tempo.
+      derivedFields:
+        - name: TraceID
+          matcherRegex: '"trace_id":"([a-f0-9]+)"'
+          url: '$${__value.raw}'
+          datasourceUid: rcd-tempo
+
+  - name: Tempo
+    type: tempo
+    uid: rcd-tempo
+    access: proxy
+    url: http://tempo:3200
+    jsonData:
+      tracesToLogsV2:
+        datasourceUid: rcd-loki
+        spanStartTimeShift: -1h
+        spanEndTimeShift: 1h

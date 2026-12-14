@@ -1,0 +1,68 @@
+# Tempo config for RCD Corp.
+#
+# Receives api_requests and deployments as OTLP spans from the collector.
+# Local filesystem backend — lab scale, no object store.
+#
+# `rcd-data generate` writes spans with start times far in the past, so three
+# limits have to be widened or backfilled traces are stored but unfindable:
+#
+#   * block_retention            — keep old blocks instead of compacting them away
+#   * wal.ingestion_time_range_slack — Tempo replaces a span's timestamp with the
+#     *ingest* time when it falls outside now ± slack (default 2m). The block's
+#     bounds then say "today" while the spans say 2025, so a span-time search
+#     window can never match the block: a 2025 window skips the block entirely,
+#     and a today window loads it but filters every trace out. Traces stay
+#     retrievable by ID, which makes the breakage easy to miss.
+#   * query_frontend.search.max_duration — the default caps a search window at
+#     168h, far less than the generated history.
+
+stream_over_http_enabled: true
+
+server:
+  http_listen_port: 3200
+  log_level: info
+
+distributor:
+  receivers:
+    otlp:
+      protocols:
+        grpc:
+          endpoint: 0.0.0.0:4317
+
+ingester:
+  max_block_duration: 5m
+
+compactor:
+  compaction:
+    # 10y: retention counts from the span's own time, and the generated history
+    # has fixed past dates, so a 1y limit deletes it as the calendar moves on.
+    block_retention: 87600h
+
+query_frontend:
+  search:
+    # 0 = no cap. The default 168h is shorter than the generated history.
+    max_duration: 0
+
+storage:
+  trace:
+    backend: local
+    # A flushed block is invisible to the querier until the next poll; 5m
+    # (the default) is a long time to wait in a lab.
+    blocklist_poll: 1m
+    wal:
+      path: /var/tempo/wal
+      # Index blocks by the span's own timestamp, not by ingest time, for
+      # anything up to 10 years old. See the note at the top of this file.
+      ingestion_time_range_slack: 87600h
+    local:
+      path: /var/tempo/blocks
+
+overrides:
+  defaults:
+    ingestion:
+      max_traces_per_user: 0
+    global:
+      max_bytes_per_trace: 0
+
+usage_report:
+  reporting_enabled: false

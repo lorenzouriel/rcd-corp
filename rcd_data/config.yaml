@@ -14,8 +14,9 @@ output:
   # Set via env var RCD_MONGODB_URL or here (not recommended for credentials)
   # mongodb_url: "mongodb://rcd:rcd@localhost:27017/rcd_corp?authSource=admin"
 
-  # Set via env var RCD_REDIS_URL or here (not recommended for credentials)
-  # redis_url: "redis://localhost:6379/0"
+  # OpenTelemetry Collector endpoint for the log/span/metric-shaped tables.
+  # Set via env var RCD_OTLP_ENDPOINT or here.
+  # otlp_endpoint: "http://localhost:4317"
 
 profiles:
   demo:

@@ -9,17 +9,22 @@ from typing import Iterator
 
 import numpy as np
 import pandas as pd
+import structlog
 import yaml
 from pydantic import BaseModel
 
+from ..routing import RELATIONAL_TABLES, Destination, destination_for
+from ..schema import LOAD_ORDER
 from ..sinks.csv_sink import CSVSink
 from ..sinks.jsonl_sink import JSONLSink
 from ..sinks.mongodb_sink import MongoDBSink
+from ..sinks.otel_sink import OTelSink
 from ..sinks.parquet_sink import ParquetSink
 from ..sinks.postgres_sink import PostgresSink
-from ..sinks.redis_sink import RedisSink
 from ..sinks.sqlserver_sink import SQLServerSink
 from ..sinks.xlsx_sink import XLSXSink
+
+log = structlog.get_logger()
 
 HIGH_VOLUME_TABLES = frozenset({"machine_telemetry", "api_requests", "app_logs"})
 PARTITION_COL = "date"
@@ -223,16 +228,54 @@ class BaseGenerator(ABC):
         return self.generate(cache, narrow, crisis_days=[])
 
 
+SINK_FLAGS = (
+    "native",
+    "csv",
+    "parquet",
+    "jsonl",
+    "xlsx",
+    "postgres",
+    "sqlserver",
+    "mongodb",
+    "otel",
+    "all",
+)
+
+SINK_FLAG_HELP = (
+    "native (per-table routing, default) | csv | parquet | jsonl | xlsx | "
+    "postgres | sqlserver | mongodb | otel | all"
+)
+
+
 class SinkDispatcher:
-    """Routes DataFrames to one or more active sinks."""
+    """Routes DataFrames to sinks, either per-table or fanned out to all.
+
+    Two modes:
+
+    * **native** (``--sink native``, the default) — each table is written
+      *once*, to the single destination declared in :mod:`rcd_data.routing`.
+      This produces a believable heterogeneous source landscape in one run.
+    * **export** (``--sink csv|parquet|…|all``) — the historical behavior:
+      every table is written to every named sink. Still the right mode for
+      pulling a complete dataset in one format.
+    """
 
     def __init__(
         self,
         sinks: list[tuple[str, object]],
         profile_name: str = "demo",
+        routes: dict[Destination, object] | None = None,
+        second_dataset: bool = False,
     ) -> None:
         self._sinks = sinks
+        self._second_dataset = second_dataset
         self._profile = profile_name
+        self._routes = routes
+
+    @property
+    def is_routed(self) -> bool:
+        """True when running in per-table ``native`` routing mode."""
+        return self._routes is not None
 
     @classmethod
     def from_flag(cls, flag: str, cfg: ProfileConfig, full_config: dict) -> "SinkDispatcher":
@@ -244,7 +287,23 @@ class SinkDispatcher:
         postgres_url = output.get("postgres_url") or os.environ.get("RCD_POSTGRES_URL")
         sqlserver_url = output.get("sqlserver_url") or os.environ.get("RCD_SQLSERVER_URL")
         mongodb_url = output.get("mongodb_url") or os.environ.get("RCD_MONGODB_URL")
-        redis_url = output.get("redis_url") or os.environ.get("RCD_REDIS_URL")
+        otlp_endpoint = output.get("otlp_endpoint") or os.environ.get("RCD_OTLP_ENDPOINT")
+
+        if flag == "native":
+            # Build one sink per destination that has tables routed to it.
+            # Every sink here constructs its client lazily (create_engine /
+            # MongoClient / OTLP exporter), so nothing connects until a write.
+            routes: dict[Destination, object] = {
+                Destination.CSV: CSVSink(csv_path),
+                Destination.PARQUET: ParquetSink(parquet_path),
+                Destination.XLSX: XLSXSink(xlsx_path),
+                Destination.POSTGRES: PostgresSink(postgres_url),
+                Destination.SQLSERVER: SQLServerSink(sqlserver_url),
+                Destination.MONGODB: MongoDBSink(mongodb_url),
+                Destination.OTEL: OTelSink(otlp_endpoint),
+            }
+            named = [(dest.value, sink) for dest, sink in routes.items()]
+            return cls(named, cfg.name, routes=routes)
 
         sinks: list[tuple[str, object]] = []
 
@@ -262,16 +321,64 @@ class SinkDispatcher:
             sinks.append(("sqlserver", SQLServerSink(sqlserver_url)))
         if flag in ("mongodb", "all"):
             sinks.append(("mongodb", MongoDBSink(mongodb_url)))
-        if flag in ("redis", "all"):
-            sinks.append(("redis", RedisSink(redis_url)))
+        if flag in ("otel", "all"):
+            sinks.append(("otel", OTelSink(otlp_endpoint)))
 
         if not sinks:
             raise ValueError(
-                f"Unknown --sink value '{flag}'. Use: csv | parquet | jsonl | xlsx | "
-                "postgres | sqlserver | mongodb | redis | all"
+                f"Unknown --sink value '{flag}'. Use: {SINK_FLAG_HELP}"
             )
 
         return cls(sinks, cfg.name)
+
+    @classmethod
+    def for_second_dataset(cls, cfg: ProfileConfig, full_config: dict) -> "SinkDispatcher":
+        """Native-mode dispatcher for SQL Server's own dataset.
+
+        It writes the relational tables to SQL Server and drops everything else,
+        which belongs to the primary (Postgres-side) dataset.
+        """
+        output = full_config.get("output", {})
+        url = output.get("sqlserver_url") or os.environ.get("RCD_SQLSERVER_URL")
+        sink = SQLServerSink(url)
+        return cls(
+            [("sqlserver", sink)],
+            cfg.name,
+            routes={Destination.SQLSERVER: sink},
+            second_dataset=True,
+        )
+
+    def finalize(self, strict: bool = True) -> None:
+        """Let sinks finish up after all writes (adds foreign keys)."""
+        for _name, sink in self._sinks:
+            finalize = getattr(sink, "finalize", None)
+            if finalize is not None and getattr(sink, "wrote_anything", True):
+                finalize(strict=strict)
+
+    @staticmethod
+    def _partition_col(table_name: str, df: pd.DataFrame) -> str | None:
+        is_high_vol = table_name in HIGH_VOLUME_TABLES
+        return PARTITION_COL if is_high_vol and PARTITION_COL in df.columns else None
+
+    def _write_routed(self, table_name: str, df: pd.DataFrame, append: bool) -> None:
+        """Write one table to its single routed destination."""
+        assert self._routes is not None
+        if self._second_dataset:
+            if table_name not in RELATIONAL_TABLES:
+                return
+            dest = Destination.SQLSERVER
+        else:
+            dest = destination_for(table_name)
+        if dest is None:
+            log.warning(
+                "sink_unrouted_table",
+                table=table_name,
+                hint="add it to rcd_data.routing.TABLE_ROUTES",
+            )
+            return
+        sink = self._routes[dest]
+        part_col = self._partition_col(table_name, df)
+        sink.write(table_name, df, part_col, append=append)  # type: ignore[union-attr]
 
     def write_all(
         self,
@@ -281,20 +388,34 @@ class SinkDispatcher:
         for table_name, df in tables.items():
             if df is None or df.empty:
                 continue
+
+            if self._routes is not None:
+                # Under routing the high-volume tables already land somewhere
+                # that can take them (Parquet or OTel), so the loadtest
+                # parquet-forcing below would only drop writes.
+                self._write_routed(table_name, df, append=False)
+                continue
+
             is_high_vol = table_name in HIGH_VOLUME_TABLES
-            part_col: str | None = PARTITION_COL if is_high_vol and "date" in df.columns else None
+            part_col = self._partition_col(table_name, df)
 
             for sink_type, sink in self._sinks:
-                if is_high_vol and self._profile == "loadtest" and sink_type != "parquet":
+                if is_high_vol and self._profile == "loadtest" and sink_type not in ("parquet", "otel"):
                     continue
                 sink.write(table_name, df, part_col)  # type: ignore[union-attr]
 
     def append_all(self, tables: dict[str, pd.DataFrame]) -> None:
-        """Write tables in append mode across all active sinks."""
-        for table_name, df in tables.items():
+        """Write tables in append mode — to their route, or across all sinks."""
+        # Parents before children: the relational stores enforce foreign keys.
+        order = {name: i for i, name in enumerate(LOAD_ORDER)}
+        for table_name, df in sorted(tables.items(), key=lambda kv: order.get(kv[0], len(order))):
             if df is None or df.empty:
                 continue
-            is_high_vol = table_name in HIGH_VOLUME_TABLES
-            part_col: str | None = PARTITION_COL if is_high_vol and "date" in df.columns else None
+
+            if self._routes is not None:
+                self._write_routed(table_name, df, append=True)
+                continue
+
+            part_col = self._partition_col(table_name, df)
             for _sink_type, sink in self._sinks:
                 sink.write(table_name, df, part_col, append=True)  # type: ignore[union-attr]

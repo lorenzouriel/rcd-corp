@@ -1,0 +1,44 @@
+# Minimal OpenTelemetry Collector config for CI.
+#
+# CI only needs to prove the generator -> collector contract: that the OTLP
+# records the sink hand-builds are accepted. The full fan-out to
+# Loki/Tempo/Prometheus is exercised locally via docker-compose with
+# docker/otel-collector-config.yaml, and running those three backends in CI
+# would add several minutes for no extra coverage of our own code.
+#
+# `debug` prints a summary per batch, so a rejected payload shows up in the
+# collector's step log.
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+        max_recv_msg_size_mib: 32
+
+processors:
+  batch:
+    send_batch_size: 1000
+    timeout: 5s
+
+exporters:
+  debug:
+    verbosity: basic
+
+service:
+  pipelines:
+    logs:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [debug]
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [debug]
+    metrics:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [debug]
+  telemetry:
+    logs:
+      level: info

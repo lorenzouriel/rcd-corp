@@ -3,66 +3,73 @@
 Run after generation:
     python -m pytest rcd_data/tests/test_referential_integrity.py -v
 
-These tests load generated Parquet or CSV output and assert zero orphan FKs
-across all fact tables referencing master data.
+These tests assert zero orphan FKs across all fact tables referencing master
+data. ``RCD_OUTPUT_FORMAT`` selects where to read from:
+
+``native`` (default)
+    Per-table routing — each table is read from the single store it was
+    routed to, which makes this a genuine **cross-store** integrity check.
+    ``orders`` lives in Postgres while ``ticket_messages`` lives in MongoDB,
+    so these assertions are what prove the split didn't break the FK graph.
+
+``parquet|csv|jsonl|xlsx|postgres|sqlserver|mongodb``
+    Export mode — every table is read back from that one target.
+
+Tables that aren't present are skipped rather than failed; use
+test_output_completeness.py to assert that something was written at all.
 """
 from __future__ import annotations
 
 import os
-from pathlib import Path
+from functools import lru_cache
 
 import pandas as pd
 import pytest
 
-from ._sink_helpers import REDIS_STREAM_PREFIX, get_db_engine, get_mongo_db, get_redis_client
+from ..routing import destination_for
+from ._sink_helpers import UNREADABLE_DESTINATIONS, load_table_from
 
 OUTPUT_DIR = os.environ.get("RCD_OUTPUT_DIR", "./output")
-FORMAT = os.environ.get("RCD_OUTPUT_FORMAT", "parquet")
+FORMAT = os.environ.get("RCD_OUTPUT_FORMAT", "native")
+
+
+@lru_cache(maxsize=None)
+def _load_cached(table: str) -> pd.DataFrame | None:
+    """Read a table once per session.
+
+    Master tables are re-read by many assertions and, under routing, each read
+    is a database round-trip rather than a local file open — so cache them.
+    """
+    if FORMAT == "native":
+        dest = destination_for(table)
+        if dest is None:
+            return None
+        if dest in UNREADABLE_DESTINATIONS:
+            return None
+        return load_table_from(table, dest)
+    return load_table_from(table, FORMAT)
 
 
 def _load(table: str) -> pd.DataFrame:
-    """Load a table from the output directory, database, or NoSQL sink."""
-    if FORMAT == "mongodb":
-        collection = get_mongo_db()[table]
-        if collection.estimated_document_count() == 0:
-            pytest.skip(f"Table '{table}' not found in mongodb database")
-        return pd.DataFrame(list(collection.find({}, {"_id": 0})))
-    elif FORMAT == "redis":
-        import json
-
-        client = get_redis_client()
-        key = f"{REDIS_STREAM_PREFIX}{table}"
-        entries = client.xrange(key)
-        if not entries:
-            pytest.skip(f"Table '{table}' not found in redis stream '{key}'")
-        return pd.DataFrame([json.loads(fields["data"]) for _, fields in entries])
-    elif FORMAT == "parquet":
-        parquet_dir = Path(OUTPUT_DIR) / "parquet" / table
-        if not parquet_dir.exists():
-            pytest.skip(f"Table '{table}' not found at {parquet_dir}")
-        return pd.read_parquet(parquet_dir)
-    elif FORMAT == "jsonl":
-        jsonl_path = Path(OUTPUT_DIR) / "jsonl" / f"{table}.jsonl"
-        if not jsonl_path.exists():
-            pytest.skip(f"Table '{table}' not found at {jsonl_path}")
-        return pd.read_json(jsonl_path, lines=True)
-    elif FORMAT == "xlsx":
-        xlsx_path = Path(OUTPUT_DIR) / "xlsx" / f"{table}.xlsx"
-        if not xlsx_path.exists():
-            pytest.skip(f"Table '{table}' not found at {xlsx_path}")
-        return pd.read_excel(xlsx_path)
-    elif FORMAT in ("postgres", "sqlserver"):
-        from sqlalchemy import inspect
-
-        engine = get_db_engine(FORMAT)
-        if not inspect(engine).has_table(table):
-            pytest.skip(f"Table '{table}' not found in {FORMAT} database")
-        return pd.read_sql_table(table, engine)
+    """Load a table from its routed destination, or from the export sink."""
+    if FORMAT == "native":
+        dest = destination_for(table)
+        if dest is None:
+            pytest.skip(f"Table '{table}' has no route in rcd_data.routing")
+        if dest in UNREADABLE_DESTINATIONS:
+            pytest.skip(
+                f"Table '{table}' is routed to '{dest.value}' and cannot be read back"
+            )
+        where = f"routed destination '{dest.value}'"
     else:
-        csv_path = Path(OUTPUT_DIR) / "csv" / f"{table}.csv"
-        if not csv_path.exists():
-            pytest.skip(f"Table '{table}' not found at {csv_path}")
-        return pd.read_csv(csv_path)
+        where = f"{FORMAT} output"
+
+    df = _load_cached(table)
+    if df is None or df.empty:
+        pytest.skip(f"Table '{table}' not found in {where}")
+    # Callers mutate nothing, but hand back a copy so a stray in-place edit in
+    # one test can't corrupt the cached frame another test reads.
+    return df.copy()
 
 
 def _assert_no_orphans(
